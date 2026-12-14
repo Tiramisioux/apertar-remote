@@ -27,6 +27,7 @@
 // Hardware code (AXP192 power chip, ST7735 screen, buttons) comes from m5stickc-sony-remote-tally.
 
 #include <Arduino.h>
+#include <Preferences.h>
 #include <ESPmDNS.h>
 #include <HTTPClient.h>
 #include <SPI.h>
@@ -227,6 +228,8 @@ struct RemoteState {
   char name[24] = APERTAR_REMOTE_NAME;
   Grove grove = Grove::None;  // set in setup() from APERTAR_GROVE, then by the camera
   bool stayAwake = APERTAR_STAY_AWAKE != 0;  // Wi-Fi power saving off all the time
+  bool dropBlink = true;     // the tally blinks while the take drops frames
+  uint32_t dropSeq = 0;      // frames dropped in takes, as the network task counted them
   bool netIdle = false;
   uint32_t lastReportMs = 0;  // last answered remote_hello       // the network task waits for the next report or press (nothing in flight)
   uint32_t lastContactMs = 0;
@@ -627,7 +630,7 @@ bool getState(const IPAddress &ip, StateScan &out, bool needPeaking) {
 }
 
 // GET /api/buffer: a small reply with "recording". Returns -1 on no answer, -2 if the route is missing.
-int getBufferRecording(const IPAddress &ip) {
+int getBufferRecording(const IPAddress &ip, long *dropped = nullptr) {
   WiFiClient client;
   HTTPClient http;
   http.setConnectTimeout(HTTP_TIMEOUT_MS);
@@ -644,6 +647,10 @@ int getBufferRecording(const IPAddress &ip) {
   }
   const String body = http.getString();
   http.end();
+  if (dropped) {
+    const int at = body.indexOf("\"recording_dropped_frames\":");
+    *dropped = at < 0 ? -1 : body.substring(at + 27).toInt();
+  }
   if (body.indexOf("\"recording\":true") >= 0) return 1;
   if (body.indexOf("\"recording\":false") >= 0) return 0;
   return -1;
@@ -776,6 +783,19 @@ int batteryPercentOf(uint16_t mv) {
   return p < 0 ? 0 : (p > 100 ? 100 : p);
 }
 
+// The draw measured on battery, kept in flash: on USB the stick reports how long it would run on battery from it.
+// Until it has run on battery for a few minutes, a rough figure for light sleep with the screen mostly off.
+constexpr float DEFAULT_BATTERY_MA = 30.0f;
+float rememberedMa = 0;  // 0: not measured yet
+
+// Approximate minutes on battery at the remembered draw (on USB too); -1 without a battery reading.
+int minutesOnBatteryOf(const BatteryFacts &b) {
+  const int pct = batteryPercentOf(b.mv);
+  if (pct < 0) return -1;
+  const float ma = rememberedMa > 1.0f ? rememberedMa : DEFAULT_BATTERY_MA;
+  return static_cast<int>(BATTERY_CAPACITY_MAH * pct / 100.0f / ma * 60.0f);
+}
+
 int minutesLeftOf(const BatteryFacts &b) {
   const int pct = batteryPercentOf(b.mv);
   if (b.usb || pct < 0) return -1;
@@ -803,7 +823,7 @@ bool sendHelloOk() {
            "\"inputs\":\"%s\",\"grove\":\"%s\",\"ip\":\"%s\",\"rssi\":\"%d\",\"battery_mv\":\"%u\","
            "\"battery_percent\":\"%d\",\"minutes_left\":\"%d\",\"usb\":\"%s\",\"charging\":\"%s\",\"stay_awake\":\"%s\"}",
            stickId, APERTAR_REMOTE_NAME, REMOTE_FIRMWARE, inputsFor(grove), groveReport(grove),
-           WiFi.localIP().toString().c_str(), WiFi.RSSI(), b.mv, batteryPercentOf(b.mv), minutesLeftOf(b),
+           WiFi.localIP().toString().c_str(), WiFi.RSSI(), b.mv, batteryPercentOf(b.mv), b.usb ? minutesOnBatteryOf(b) : minutesLeftOf(b),
            b.usb ? "true" : "false", b.charging ? "true" : "false", stayAwakeNow ? "true" : "false");
   String error, reply;
   const bool ok = postCommand(json, error, &reply);
@@ -832,12 +852,14 @@ bool sendHelloOk() {
   const int used = jsonBool(reply, "used");
   const int tally = jsonBool(reply, "tally");
   const int stayAwake = jsonBool(reply, "stay_awake");
+  const int dropBlink = jsonBool(reply, "drop_blink");
   portENTER_CRITICAL(&sharedMux);
   bool changed = shared.mode != Mode::Managed;
   shared.mode = Mode::Managed;
   if (used >= 0 && shared.used != (used == 1)) { shared.used = used == 1; changed = true; }
   if (tally >= 0) shared.tally = tally == 1;
   if (stayAwake >= 0) shared.stayAwake = stayAwake == 1;
+  if (dropBlink >= 0) shared.dropBlink = dropBlink == 1;
   if (hasName && name != shared.name) {
     strncpy(shared.name, name.c_str(), sizeof(shared.name) - 1);
     shared.name[sizeof(shared.name) - 1] = 0;
@@ -982,7 +1004,7 @@ void serveStatus() {
            "\"recording\":%s,\"stay_awake\":%s}",
            REMOTE_FIRMWARE, stickId, st.name, kModes[static_cast<int>(st.mode)], st.used ? "true" : "false",
            st.tally ? "true" : "false", groveReport(st.grove), inputsFor(st.grove), b.mv, pct, b.ma,
-           b.maAvg, minutesLeftOf(b), b.usb ? "true" : "false", b.charging ? "true" : "false",
+           b.maAvg, b.usb ? minutesOnBatteryOf(b) : minutesLeftOf(b), b.usb ? "true" : "false", b.charging ? "true" : "false",
            static_cast<unsigned long>(millis() / 1000), lightSleepStatus, screenIsOn ? "true" : "false", WiFi.RSSI(),
            st.camera ? "true" : "false", st.recording ? "true" : "false", st.stayAwake ? "true" : "false");
   statusServer.send(200, "application/json", json);
@@ -1130,7 +1152,18 @@ void networkTask(void *) {
       StateScan s;
       if (getState(cameraIp, s, true)) noteContact(s);
     } else {
-      const int rec = getBufferRecording(cameraIp);
+      long dropped = -1;
+      const int rec = getBufferRecording(cameraIp, &dropped);
+      // Dropped frames in the take: Core's count since the take began (it starts again at 0 with each take).
+      static long lastDropped = -1;
+      if (dropped >= 0) {
+        if (rec == 1 && lastDropped >= 0 && dropped > lastDropped) {
+          portENTER_CRITICAL(&sharedMux);
+          shared.dropSeq += static_cast<uint32_t>(dropped - lastDropped);
+          portEXIT_CRITICAL(&sharedMux);
+        }
+        lastDropped = dropped;
+      }
       if (rec == -2) {
         bufferRouteMissing = true;
       } else if (rec >= 0) {
@@ -1600,12 +1633,15 @@ void pollGrove() {
 
 }  // namespace
 
+void loadRememberedDraw();
+
 void setup() {
   Serial.begin(115200);
   setCpuFrequencyMhz(80);
   pinMode(REC_LED_PIN, OUTPUT);
   digitalWrite(REC_LED_PIN, REC_LED_OFF);
   pmu.begin();
+  loadRememberedDraw();
   screen.begin();
   buttonA.begin();
   buttonB.begin();
@@ -1627,6 +1663,32 @@ void setup() {
   // A wake from deep sleep by button A is a wake, not a record press (A is still down: begin() skips it).
 }
 
+Preferences store;
+uint32_t onBatterySinceMs = 0;
+uint32_t lastDrawSaveMs = 0;
+
+void loadRememberedDraw() {
+  store.begin("remote", false);
+  rememberedMa = store.getFloat("ma", 0);
+}
+
+// After 3 minutes on battery, keep the 60 s average draw; written to flash at most every 5 minutes, and only
+// when it moved by more than a tenth.
+void rememberDraw(const BatteryFacts &b) {
+  if (b.usb) {
+    onBatterySinceMs = 0;
+    return;
+  }
+  if (onBatterySinceMs == 0) onBatterySinceMs = millis();
+  if (millis() - onBatterySinceMs < 180000 || b.maAvg <= 1.0f) return;
+  rememberedMa = b.maAvg;
+  if (lastDrawSaveMs != 0 && millis() - lastDrawSaveMs < 300000) return;
+  const float saved = store.getFloat("ma", 0);
+  if (saved > 1.0f && fabsf(saved - b.maAvg) < saved * 0.1f) return;
+  store.putFloat("ma", b.maAvg);
+  lastDrawSaveMs = millis();
+}
+
 void sampleBattery() {
   if (millis() - lastBatterySampleMs < 1000) return;
   lastBatterySampleMs = millis();
@@ -1640,12 +1702,16 @@ void sampleBattery() {
   battery = b;
   screenIsOn = screenOn;
   portEXIT_CRITICAL(&sharedMux);
+  rememberDraw(b);
 }
 
 bool lowWarned = false;
 uint32_t lastBatterySeq = 0;
 uint32_t lastIdentifySeq = 0;
 uint32_t identifyUntilMs = 0;   // Identify: the LED blinks and the screen shows the name until then
+uint32_t lastDropSeq = 0;
+uint32_t dropWarnUntilMs = 0;   // dropped frames: the tally blinks (dark 100 ms, lit 100 ms) until then
+constexpr uint32_t DROP_WARN_MS = 2000;   // each new drop: at least 2 s of blinking from that moment
 constexpr uint32_t IDENTIFY_MS = 4000;
 
 void showBattery() {
@@ -1727,11 +1793,20 @@ void loop() {
     wakeScreen();
     setMessage(s.name[0] ? upper(String(s.name)).c_str() : "IDENTIFY");
   }
+  const bool tallyLit = s.tally && s.used && s.camera && s.recording && !s.standby;
+  if (s.dropSeq != lastDropSeq) {
+    // Frames dropped since the last look: blink for 2 s from now, longer while drops keep coming.
+    if (s.dropBlink && tallyLit) dropWarnUntilMs = millis() + DROP_WARN_MS;
+    lastDropSeq = s.dropSeq;
+  }
   if (identifyUntilMs && millis() < identifyUntilMs)
     digitalWrite(REC_LED_PIN, (millis() / 150) % 2 ? REC_LED_ON : REC_LED_OFF);
+  else if (dropWarnUntilMs && static_cast<int32_t>(millis() - dropWarnUntilMs) < 0 && tallyLit)
+    digitalWrite(REC_LED_PIN, (millis() / 100) % 2 ? REC_LED_ON : REC_LED_OFF);
   else {
     identifyUntilMs = 0;
-    digitalWrite(REC_LED_PIN, s.tally && s.used && s.camera && s.recording && !s.standby ? REC_LED_ON : REC_LED_OFF);
+    dropWarnUntilMs = 0;
+    digitalWrite(REC_LED_PIN, tallyLit ? REC_LED_ON : REC_LED_OFF);
   }
 
   // A change seen by the network task redraws a lit screen; it leaves a dark screen dark.
