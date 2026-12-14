@@ -1,3 +1,5 @@
 m5stickc_remote/config.h
 build/
 .DS_Store
+pio/.pio/
+pio/sdkconfig.m5stickc_pm

@@ -859,11 +859,13 @@ void enableAutoLightSleep() {
   if (!AUTO_LIGHT_SLEEP) return;
   esp_pm_config_esp32_t pm = {};
   pm.max_freq_mhz = 80;
-  pm.min_freq_mhz = 40;
+  pm.min_freq_mhz = 80;  // no frequency scaling: at 40 MHz the UART clock shifts and the serial log garbles
   pm.light_sleep_enable = true;
+  Serial.flush();  // light sleep cuts off text still in the UART buffer
   const esp_err_t err = esp_pm_configure(&pm);
   snprintf(lightSleepStatus, sizeof(lightSleepStatus), "%s", err == ESP_OK ? "on" : esp_err_to_name(err));
   Serial.printf("automatic light sleep: %s\n", lightSleepStatus);
+  Serial.flush();
 }
 
 }  // namespace
@@ -952,5 +954,5 @@ void loop() {
 
   if (configured() && !s.camera && !pmu.usbPower() && millis() - lastCameraSeenMs > DEEP_SLEEP_AFTER_MS) goDeepSleep();
 
-  delay(10);
+  delay(screenOn ? 10 : 40);  // longer naps with the screen off let the chip light-sleep (PM build)
 }

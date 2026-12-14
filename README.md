@@ -30,7 +30,9 @@ The firmware turns presses into **events** (A click, B click, B hold) and looks 
 
 ## Power
 
-- CPU at 80 MHz and Wi-Fi max modem sleep. Automatic light sleep is not available: the prebuilt Arduino cores (M5Stack 2.1.4, Espressif 3.3.10) are built without `CONFIG_PM_ENABLE`.
+- CPU at 80 MHz and Wi-Fi max modem sleep.
+- Automatic light sleep needs the **PlatformIO build** (`pio/`): Arduino runs as an ESP-IDF component there, with `CONFIG_PM_ENABLE` and tickless idle on. The prebuilt Arduino cores (M5Stack 2.1.4, Espressif 3.3.10) leave power management out, so the Arduino IDE build runs without light sleep. `/status` says which: `"light_sleep":"on"`.
+- No frequency scaling (min = max = 80 MHz): at 40 MHz the UART clock shifts and serial output garbles.
 - Screen off after 15 s; record state polled once a second while idle.
 - Deep sleep after 5 minutes without the camera (and not on USB). **A** wakes it.
 - The power button (left side) switches it off completely.
@@ -46,6 +48,15 @@ cp m5stickc_remote/config.example.h m5stickc_remote/config.h   # then fill in th
 scripts/build.sh                                                # compile
 scripts/build.sh /dev/cu.usbserial-XXXX                         # compile and upload
 ```
+
+Power-managed build (automatic light sleep), with [PlatformIO](https://platformio.org) installed:
+
+```bash
+pio run -d pio                                              # compile (first run downloads ESP-IDF, ~3 min)
+pio run -d pio -t upload --upload-port /dev/cu.usbserial-XXXX
+```
+
+It compiles the same sketch (`pio/src/main.cpp` includes `m5stickc_remote/m5stickc_remote.ino`).
 
 `config.h` is ignored by git; it holds the Wi-Fi password.
 
