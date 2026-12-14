@@ -33,7 +33,7 @@ Over the camera's Wi-Fi, to Apertar Core's WebUI port (8000), `POST /api/command
 
 | Command | When | Carries |
 | --- | --- | --- |
-| `remote_hello` | at connect, every 2 minutes (the battery report), every 3 s while the screen is on, after each input | `id` (Wi-Fi MAC), `name` (suggested), `firmware`, `inputs`, `grove`, `battery_percent`, `minutes_left`, `usb`, `charging`, `rssi`, `stay_awake`. Reply: `name`, `used`, `tally`, `grove`, `stay_awake`, `nap`, `recording`, `standby`, `focus_peaking_enabled` |
+| `remote_hello` | at connect, every minute (the battery report), every 3 s while the screen is on, after each input | `id` (Wi-Fi MAC), `name` (suggested), `firmware`, `inputs`, `grove`, `battery_percent`, `minutes_left`, `usb`, `charging`, `rssi`, `stay_awake`. Reply: `name`, `used`, `tally`, `grove`, `stay_awake`, `nap`, `recording`, `standby`, `focus_peaking_enabled` |
 | `remote_input` | each gesture, turn or pot move | `id`, `input`, and `gesture`, `gesture`+`steps` or `value`. Reply: `text` for the screen, `local` (`battery`) |
 
 The camera owns the setup: a stick is **in use** once the camera has a name for its id. **Sticks with the same name share one setup and act together** (one on the top handle, one on the side handle).
@@ -45,7 +45,7 @@ The camera owns the setup: a stick is **in use** once the camera has a name for 
 ## Power
 
 - Wi-Fi stays joined in min modem sleep, so a press reaches the camera at once (the reply within about 0.3 s).
-- Quiet between reports: with the screen off and the tally off, the stick sends nothing until the next report (2 minutes) or a press. With the tally on, it reads the record state once a second.
+- Quiet between reports: with the screen off and the tally off, the stick sends nothing until the next report (1 minute) or a press. With the tally on, it reads the record state once a second.
 - **Naps** (opt-in, `APERTAR_NAP` or the camera's `nap`): light sleep after a minute with the screen off. Wakes on A, B, a direct Grove encoder or buttons, a NeoRotary 4 with INT wired to G36 (`APERTAR_NEO_INT_PIN 36`), or the report timer. Wi-Fi drops during a nap, so the first press after one waits about 2 s. Pots cannot wake it: with pots, or a NeoRotary 4 without INT, it stays awake.
 - **Stay awake** (`APERTAR_STAY_AWAKE` or the camera's `stay_awake`): no naps.
 - Deep sleep after 5 minutes without any camera (and not on USB). **A** wakes it.

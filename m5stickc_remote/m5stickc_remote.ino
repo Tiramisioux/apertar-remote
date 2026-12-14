@@ -95,7 +95,7 @@ namespace {
 constexpr uint32_t FAST_POLL_ACTIVE_MS = 300;     // record state while the screen is on or recording
 constexpr uint32_t FAST_POLL_IDLE_MS = 1000;      // record state with the screen off, only for the tally LED
 constexpr uint32_t STATE_POLL_MS = 3000;          // full state (standby, peaking) while the screen is on
-constexpr uint32_t REPORT_EVERY_MS = 2UL * 60UL * 1000UL;  // battery report to the camera; quiet in between
+constexpr uint32_t REPORT_EVERY_MS = 60UL * 1000UL;  // battery report to the camera; quiet in between
 constexpr uint32_t NAP_AFTER_MS = 60000;   // screen off this long with nothing to do: light sleep between wakes
 constexpr uint32_t HTTP_TIMEOUT_MS = 1500;
 constexpr uint32_t CONTACT_LOST_MS = 4000;        // no answer this long: the LED goes out
@@ -1085,17 +1085,17 @@ void networkTask(void *) {
     }
     lastFast = millis();
     const bool reportDue = millis() - lastReport >= REPORT_EVERY_MS;
-    if (now.mode != Mode::BuiltIn && (reportDue || (screenLit && millis() - lastState >= STATE_POLL_MS))) {
+    if (now.mode == Mode::BuiltIn && reportDue) {
+      // Built-in mode asks again at each report: after a Core update with remote_hello, the stick switches to
+      // managed within a minute (an unknown command keeps it built-in; no answer: search again).
+      lastReport = lastState = millis();
+      if (!sendHelloOk()) markLost();
+    } else if (now.mode != Mode::BuiltIn && (reportDue || (screenLit && millis() - lastState >= STATE_POLL_MS))) {
       // remote_hello: the battery report (every REPORT_EVERY_MS), and name/use/state while the screen is on.
       lastReport = lastState = millis();
       if (!sendHelloOk()) markLost();
     } else if (!live) {
-      if (reportDue) {
-        // Built-in mode has nowhere to report to: just check the camera is still there.
-        lastReport = millis();
-        StateScan s;
-        if (getState(cameraIp, s, false)) noteContact(s); else markLost();
-      }
+      // quiet until the next report or press
     } else if (now.mode == Mode::BuiltIn && (bufferRouteMissing || (screenLit && millis() - lastState >= STATE_POLL_MS))) {
       lastState = millis();
       StateScan s;
