@@ -1,16 +1,24 @@
-// Apertar remote for the original M5StickC.
+// Apertar remote for the original M5StickC: one generic firmware, set up from the camera.
 //
-// The firmware turns presses into events (A click, B click, B hold) and looks each event up in
-// EVENT_ACTIONS below. Today the table is fixed in this file; later Apertar can hand it over, so the
-// firmware itself stays the same.
+// Each button (A = front, B = side) gives the gestures of Core's own buttons (ButtonGesture.hpp, after
+// Cinemate's SmartButton): press (at once), single, double and triple click (read 0.5 s after the last
+// release), and hold (3 s). The stick sends each gesture to the camera; the camera's hardware file
+// ([m5_remote] in apertar-hardware.conf, the WebUI's Hardware page) says what it does.
 //
-//   A click (front button)  record start/stop (as Core's record_toggle: in standby a press wakes)
-//   B click (side button)   focus peaking on/off
-//   B hold                  battery screen for a few seconds
-//   red LED                 lit while the camera records
+// Managed mode (Core knows remote_hello / remote_input):
+//   POST {"cmd":"remote_hello", id, name, battery...}  every poll; the reply says the stick's name,
+//        whether it is in use, whether the tally LED is on, and recording / standby.
+//   POST {"cmd":"remote_input", id, button, gesture}   per gesture; Core runs the assigned action.
+//   A stick is in use once the camera has a name for its id. Sticks with the same name share one
+//   set of buttons and act together (for example one on the top handle, one on the side handle).
 //
-// It talks to Apertar Core's WebUI port over Wi-Fi (HTTP, port 8000): GET /api/buffer and
-// GET /api/state to read the camera, POST /api/command to send commands.
+// Built-in mode (a camera whose Core answers "unknown command" to remote_hello):
+//   A press          record start/stop (as Core's record_toggle: in standby a press wakes)
+//   B single click   focus peaking on/off
+//   B hold           battery screen for a few seconds
+//   red LED          lit while the camera records
+//
+// Either way it talks to Apertar Core's WebUI port over Wi-Fi (HTTP, port 8000).
 //
 // Power: CPU at 80 MHz, Wi-Fi max modem sleep (automatic light sleep is tried; the prebuilt cores refuse it), screen
 // off after SCREEN_ON_MS, slower polling while idle, and deep sleep (wake with button A) after
@@ -57,14 +65,38 @@
 #ifndef APERTAR_PEAKING_COLOR
 #define APERTAR_PEAKING_COLOR "Green"
 #endif
+#ifndef APERTAR_REMOTE_NAME
+#define APERTAR_REMOTE_NAME "apertar-remote"  // suggested to the camera; the camera's hardware file decides
+#endif
+#ifndef APERTAR_TALLY
+#define APERTAR_TALLY 1  // built-in mode: red LED while recording (managed mode: the camera says)
+#endif
+
+#ifndef APERTAR_GROVE
+#define APERTAR_GROVE "auto"  // until the camera says: auto, none, buttons, pot, pots, encoder or neorotary4
+#endif
+
+#ifndef APERTAR_STAY_AWAKE
+#define APERTAR_STAY_AWAKE 0  // 1 = no naps (pots need this); the camera's setting wins once it answers
+#endif
+#ifndef APERTAR_NAP
+#define APERTAR_NAP 0  // 1 = light-sleep naps when idle; REC then waits about 2 s for Wi-Fi after a nap
+#endif
+#ifndef APERTAR_NEO_INT_PIN
+#define APERTAR_NEO_INT_PIN -1  // 36 when the NeoRotary 4's INT is wired to G36: then a knob wakes the stick
+#endif
+
+#define REMOTE_FIRMWARE "2"
 
 namespace {
 
 // ---------------------------------------------------------------- settings
 
 constexpr uint32_t FAST_POLL_ACTIVE_MS = 300;     // record state while the screen is on or recording
-constexpr uint32_t FAST_POLL_IDLE_MS = 1000;      // record state while idle
-constexpr uint32_t STATE_POLL_MS = 3000;          // full state (standby, peaking)
+constexpr uint32_t FAST_POLL_IDLE_MS = 1000;      // record state with the screen off, only for the tally LED
+constexpr uint32_t STATE_POLL_MS = 3000;          // full state (standby, peaking) while the screen is on
+constexpr uint32_t REPORT_EVERY_MS = 2UL * 60UL * 1000UL;  // battery report to the camera; quiet in between
+constexpr uint32_t NAP_AFTER_MS = 60000;   // screen off this long with nothing to do: light sleep between wakes
 constexpr uint32_t HTTP_TIMEOUT_MS = 1500;
 constexpr uint32_t CONTACT_LOST_MS = 4000;        // no answer this long: the LED goes out
 constexpr uint32_t SCREEN_ON_MS = 15000;          // screen stays on this long after a press or a change
@@ -73,7 +105,10 @@ constexpr uint32_t BATTERY_SCREEN_MS = 4000;
 constexpr uint32_t DEEP_SLEEP_AFTER_MS = 5UL * 60UL * 1000UL;  // no camera this long: deep sleep
 constexpr bool AUTO_LIGHT_SLEEP = true;
 constexpr uint32_t BUTTON_DEBOUNCE_MS = 25;
-constexpr uint32_t BUTTON_LONG_PRESS_MS = 700;
+// Core's ButtonGesture timings, so a stick button counts like a GPIO button.
+constexpr uint32_t CLICK_WINDOW_MS = 500;   // clicks read this long after the last release
+constexpr uint32_t LONG_PRESS_MS = 500;     // a press this long is no click
+constexpr uint32_t HOLD_MS = 3000;          // a press this long fires hold
 constexpr uint8_t SCREEN_BRIGHTNESS_PERCENT = 40;
 constexpr uint16_t BATTERY_EMPTY_MV = 3300;
 constexpr uint16_t BATTERY_FULL_MV = 4150;
@@ -106,17 +141,81 @@ constexpr uint16_t COLOR_BLUE = 0x3B7F;  // light blue, readable on black
 
 // ---------------------------------------------------------------- events and actions
 
-enum class Event : uint8_t { AClick, BClick, BHold, Count };
-enum class Action : uint8_t { None, RecordToggle, PeakingToggle, BatteryScreen };
+enum class Gesture : uint8_t { Press, Single, Double, Triple, Hold };
+const char *const GESTURE_NAMES[] = {"press", "single", "double", "triple", "hold"};
 
-// The one place that says what each press does. Later this table comes from Apertar.
-Action EVENT_ACTIONS[static_cast<size_t>(Event::Count)] = {
-    Action::RecordToggle,   // A click
-    Action::PeakingToggle,  // B click
-    Action::BatteryScreen,  // B hold
+// The inputs this board offers, sent in remote_hello so the camera shows only these. Inputs are named so
+// more can follow without a protocol change: Grove or GPIO pins ("g26", "g36": pushes with gestures) and
+// potentiometers ("pot0": a value 0..1 in remote_input's value field instead of a gesture).
+//
+// The Grove port (G32 yellow, G33 white, 3.3 V) takes one of these, set per name on the camera
+// (<name>_grove=) or, until the camera says, by APERTAR_GROVE in config.h:
+//   none      nothing
+//   buttons   two push buttons to GND: inputs g32, g33 (gestures, as a and b)
+//   pot       one potentiometer, wiper on G33: input pot0 (value 0..4095)
+//   pots      two potentiometers, wipers on G32 and G33: inputs pot0, pot1
+//   encoder   a rotary encoder, A on G32, B on G33, common to GND: input enc0 (gestures cw / ccw with steps)
+//   auto      (default) an Adafruit NeoRotary 4 (Quad Rotary Encoder, seesaw I2C 0x49) when one is
+//             attached: SDA G32, SCL G33. Inputs enc0..enc3, each with turns (cw / ccw) and push gestures.
+//             Checked every few seconds; plugged in or out, the camera hears at once.
+//   neorotary4  the same, named explicitly
+enum class Grove : uint8_t { None, Buttons, Pot, Pots, Encoder, Auto, NeoRotary4 };
+const char *const GROVE_NAMES[] = {"none", "buttons", "pot", "pots", "encoder", "auto", "neorotary4"};
+constexpr int GROVE_COUNT = 7;
+volatile bool neoAttached = false;  // a NeoRotary 4 answers on the Grove port
+constexpr int GROVE_PIN_1 = 32;   // yellow
+constexpr int GROVE_PIN_2 = 33;   // white
+constexpr int POT_DEADBAND = 32;  // of 4095, as Core's [grove_analog] deadband
+constexpr uint32_t POT_SEND_MS = 80;
+
+Grove groveFromName(const String &name, Grove fallback) {
+  for (uint8_t i = 0; i < GROVE_COUNT; ++i)
+    if (name == GROVE_NAMES[i]) return static_cast<Grove>(i);
+  return fallback;
+}
+
+const char *inputsFor(Grove g) {
+  switch (g) {
+    case Grove::Buttons: return "a,b,g32,g33";
+    case Grove::Pot: return "a,b,pot0";
+    case Grove::Pots: return "a,b,pot0,pot1";
+    case Grove::Encoder: return "a,b,enc0";
+    case Grove::Auto:
+    case Grove::NeoRotary4: return neoAttached ? "a,b,enc0,enc1,enc2,enc3" : "a,b";
+    default: return "a,b";
+  }
+}
+
+enum class InputKind : uint8_t { Gesture, Turn, Value, Refresh };  // Refresh: the screen lit, read the camera now
+
+struct InputEvent {
+  char input[6];    // "a", "b", "g32", "g33", "pot0", "pot1", "enc0"
+  InputKind kind;
+  Gesture gesture;  // kind Gesture
+  int16_t amount;   // kind Turn: steps, + = cw, - = ccw; kind Value: 0..4095
 };
 
+InputEvent gestureEvent(const char *input, Gesture g) {
+  InputEvent e{};
+  strncpy(e.input, input, sizeof(e.input) - 1);
+  e.kind = InputKind::Gesture;
+  e.gesture = g;
+  return e;
+}
+
+// Built-in mode only: what each gesture does when the camera has no remote settings.
+enum class Action : uint8_t { None, RecordToggle, PeakingToggle, BatteryScreen };
+Action builtInAction(const InputEvent &e) {
+  if (e.kind != InputKind::Gesture) return Action::None;
+  if (strcmp(e.input, "a") == 0 && e.gesture == Gesture::Press) return Action::RecordToggle;
+  if (strcmp(e.input, "b") == 0 && e.gesture == Gesture::Single) return Action::PeakingToggle;
+  if (strcmp(e.input, "b") == 0 && e.gesture == Gesture::Hold) return Action::BatteryScreen;
+  return Action::None;
+}
+
 // ---------------------------------------------------------------- shared state (UI task <-> network task)
+
+enum class Mode : uint8_t { Unknown, Managed, BuiltIn };
 
 struct RemoteState {
   bool wifi = false;
@@ -126,11 +225,22 @@ struct RemoteState {
   bool peaking = false;
   bool peakingKnown = false;
   bool busy = false;
+  Mode mode = Mode::Unknown;
+  bool used = false;         // managed: the camera has a name for this stick
+  bool tally = APERTAR_TALLY != 0;
+  char name[24] = APERTAR_REMOTE_NAME;
+  Grove grove = Grove::None;  // set in setup() from APERTAR_GROVE, then by the camera
+  bool stayAwake = APERTAR_STAY_AWAKE != 0;  // no naps
+  bool napAllowed = APERTAR_NAP != 0;         // naps trade instant REC for battery; off by default
+  bool netIdle = false;
+  uint32_t lastReportMs = 0;  // last answered remote_hello       // the network task waits for the next report or press (nothing in flight)
   uint32_t lastContactMs = 0;
-  uint32_t changeSeq = 0;    // bumps when recording/peaking/standby change
+  uint32_t changeSeq = 0;    // bumps when recording/peaking/standby/name/use change
+  uint32_t batterySeq = 0;   // bumps when the camera asks for the battery screen
   char message[24] = {0};
   uint32_t messageAtMs = 0;
 };
+char stickId[13] = "";       // the Wi-Fi MAC as 12 hex digits
 
 RemoteState shared;
 portMUX_TYPE sharedMux = portMUX_INITIALIZER_UNLOCKED;
@@ -146,6 +256,7 @@ struct BatteryFacts {
 };
 BatteryFacts battery;
 char lightSleepStatus[32] = "off";
+uint32_t napCount = 0;
 bool screenIsOn = true;
 
 RemoteState snapshot() {
@@ -165,53 +276,89 @@ void setMessage(const char *text) {
 
 // ---------------------------------------------------------------- hardware (from m5stickc-sony-remote-tally)
 
-class DebouncedButton {
+// A debounced button with Core's gestures (src/hardware/ButtonGesture.hpp): press fires on every press, at
+// once; releases count as clicks, read CLICK_WINDOW_MS after the last one (1 single, 2 double, 3+ triple);
+// a press held LONG_PRESS_MS is no click and clears the count; one held HOLD_MS fires hold.
+class GestureButton {
  public:
-  DebouncedButton(int pin, bool clickOnPress) : pin_(pin), clickOnPress_(clickOnPress) {}
+  explicit GestureButton(int pin) : pin_(pin) {}
 
   void begin() {
-    pinMode(pin_, INPUT);
-    stable_ = raw();
-    lastRaw_ = stable_;
-    lastChangeMs_ = millis();
-    armed_ = !stable_;  // a button held at boot does not count
+    if (pin_ >= 0) pinMode(pin_, INPUT);
+    beginWith(raw());
   }
 
-  void tick() {
+  void beginWith(bool pressedNow) {
+    stable_ = pressedNow;
+    lastRaw_ = stable_;
+    lastChangeMs_ = millis();
+    armed_ = !stable_;  // a button held at boot (the deep-sleep wake) counts from its next press
+  }
+
+  // Call every loop; appends the gestures that fired (at most 3) to out, returns how many.
+  int tick(Gesture *out) { return update(raw(), out); }
+
+  // The same for a button read some other way (a NeoRotary 4 push over I2C): r = pressed now.
+  int update(bool r, Gesture *out) {
+    int n = 0;
     const uint32_t now = millis();
-    const bool r = raw();
     if (r != lastRaw_) {
       lastRaw_ = r;
       lastChangeMs_ = now;
     }
     if (r != stable_ && now - lastChangeMs_ >= BUTTON_DEBOUNCE_MS) {
       stable_ = r;
+      if (!armed_) {
+        if (!stable_) armed_ = true;
+        return 0;
+      }
       if (stable_) {
-        pressMs_ = now;
-        longReported_ = false;
-        if (clickOnPress_ && armed_) click_ = true;
+        downAtMs_ = now;
+        longPress_ = false;
+        holdFired_ = false;
+        out[n++] = Gesture::Press;
       } else {
-        if (armed_ && !clickOnPress_ && !longReported_) click_ = true;
-        armed_ = true;
-        longReported_ = false;
+        if (longPress_ || now - downAtMs_ >= LONG_PRESS_MS)
+          clicks_ = 0;
+        else
+          ++clicks_;
+        lastReleaseMs_ = now;
       }
     }
-    if (stable_ && armed_ && !longReported_ && now - pressMs_ >= BUTTON_LONG_PRESS_MS) {
-      long_ = true;
-      longReported_ = true;
+    if (!armed_) return n;
+    if (stable_) {
+      if (!longPress_ && now - downAtMs_ >= LONG_PRESS_MS) {
+        longPress_ = true;
+        clicks_ = 0;
+      }
+      if (!holdFired_ && now - downAtMs_ >= HOLD_MS) {
+        holdFired_ = true;
+        out[n++] = Gesture::Hold;
+      }
+    } else if (clicks_ > 0 && now - lastReleaseMs_ >= CLICK_WINDOW_MS) {
+      out[n++] = clicks_ == 1 ? Gesture::Single : clicks_ == 2 ? Gesture::Double : Gesture::Triple;
+      clicks_ = 0;
+    }
+    return n;
+  }
+
+  // The press so far fires nothing more (a press that only lit the screen).
+  void consume() {
+    clicks_ = 0;
+    if (stable_) {
+      longPress_ = true;
+      holdFired_ = true;
     }
   }
 
   bool pressed() const { return stable_; }
-  bool takeClick() { const bool c = click_; click_ = false; return c; }
-  bool takeLong() { const bool l = long_; long_ = false; return l; }
 
  private:
-  bool raw() const { return digitalRead(pin_) == LOW; }
+  bool raw() const { return pin_ >= 0 && digitalRead(pin_) == LOW; }
   const int pin_;
-  const bool clickOnPress_;
-  bool stable_ = false, lastRaw_ = false, armed_ = false, click_ = false, long_ = false, longReported_ = false;
-  uint32_t lastChangeMs_ = 0, pressMs_ = 0;
+  bool stable_ = false, lastRaw_ = false, armed_ = false, longPress_ = false, holdFired_ = false;
+  int clicks_ = 0;
+  uint32_t lastChangeMs_ = 0, downAtMs_ = 0, lastReleaseMs_ = 0;
 };
 
 class PmuControl {
@@ -407,8 +554,8 @@ class StickDisplay {
   SPIClass *spi_ = nullptr;
 };
 
-DebouncedButton buttonA(BUTTON_A_PIN, true);   // record fires on press, not on release
-DebouncedButton buttonB(BUTTON_B_PIN, false);  // click on release, so a hold is not also a click
+GestureButton buttonA(BUTTON_A_PIN);
+GestureButton buttonB(BUTTON_B_PIN);
 PmuControl pmu;
 StickDisplay screen;
 
@@ -507,8 +654,8 @@ int getBufferRecording(const IPAddress &ip) {
   return -1;
 }
 
-// POST /api/command. Fills error with Core's error text when the reply is not ok.
-bool postCommand(const String &json, String &error) {
+// POST /api/command. reply gets Core's whole reply; error gets its error text when the reply is not ok.
+bool postCommand(const String &json, String &error, String *replyOut = nullptr) {
   WiFiClient client;
   HTTPClient http;
   http.setConnectTimeout(HTTP_TIMEOUT_MS);
@@ -521,8 +668,9 @@ bool postCommand(const String &json, String &error) {
   const int code = http.POST(json);
   const String reply = code > 0 ? http.getString() : String();
   http.end();
-  Serial.printf("POST %s -> %d %s\n", json.c_str(), code, reply.c_str());
+  if (replyOut) *replyOut = reply;
   if (code > 0 && reply.indexOf("\"ok\":true") >= 0) return true;
+  Serial.printf("POST %s -> %d %s\n", json.c_str(), code, reply.c_str());
   const int at = reply.indexOf("\"error\":\"");
   if (at >= 0) {
     const int start = at + 9;
@@ -532,6 +680,34 @@ bool postCommand(const String &json, String &error) {
     error = code > 0 ? "ERROR " + String(code) : "NO CAMERA";
   }
   return false;
+}
+
+// Small reply readers: the first "key":true/false, or "key":"text". -1 / false when the key is missing.
+int jsonBool(const String &body, const char *key) {
+  const String k = String("\"") + key + "\":";
+  int at = body.indexOf(k);
+  if (at < 0) return -1;
+  at += k.length();
+  while (at < static_cast<int>(body.length()) && body[at] == ' ') ++at;
+  if (body.startsWith("true", at) || body.startsWith("\"true\"", at)) return 1;
+  if (body.startsWith("false", at) || body.startsWith("\"false\"", at)) return 0;
+  return -1;
+}
+
+bool jsonString(const String &body, const char *key, String &out) {
+  const String k = String("\"") + key + "\":\"";
+  const int at = body.indexOf(k);
+  if (at < 0) return false;
+  const int start = at + k.length();
+  const int stop = body.indexOf('"', start);
+  if (stop < 0) return false;
+  out = body.substring(start, stop);
+  return true;
+}
+
+String upper(String text) {
+  text.toUpperCase();
+  return text;
 }
 
 void noteContact(const StateScan &s) {
@@ -599,12 +775,104 @@ void setBusy(bool busy) {
   portEXIT_CRITICAL(&sharedMux);
 }
 
-void runAction(Action action) {
-  if (action == Action::None || action == Action::BatteryScreen) return;  // local actions
-  if (!cameraIpKnown) {
-    setMessage("NO CAMERA");
-    return;
+int batteryPercentOf(uint16_t mv) {
+  if (mv == 0) return -1;
+  const int p = (static_cast<int>(mv) - BATTERY_EMPTY_MV) * 100 / (BATTERY_FULL_MV - BATTERY_EMPTY_MV);
+  return p < 0 ? 0 : (p > 100 ? 100 : p);
+}
+
+int minutesLeftOf(const BatteryFacts &b) {
+  const int pct = batteryPercentOf(b.mv);
+  if (b.usb || pct < 0) return -1;
+  if (b.maAvg > 1.0f) return static_cast<int>(BATTERY_CAPACITY_MAH * pct / 100.0f / b.maAvg * 60.0f);
+  return pct < 15 ? LOW_BATTERY_MINUTES : -1;
+}
+
+// What is on the Grove port, for the camera: the setting, or "neorotary4" once auto found one.
+const char *groveReport(Grove g) {
+  if (g == Grove::Auto) return neoAttached ? "neorotary4" : "auto";
+  return GROVE_NAMES[static_cast<int>(g)];
+}
+
+// remote_hello: who this stick is and how its battery is; the reply says its name, whether it is in use,
+// the tally, the Grove setup and the camera's state. Core without the command: built-in mode.
+bool sendHelloOk() {
+  portENTER_CRITICAL(&sharedMux);
+  const BatteryFacts b = battery;
+  const Grove grove = shared.grove;
+  const bool stayAwakeNow = shared.stayAwake;
+  portEXIT_CRITICAL(&sharedMux);
+  char json[440];
+  snprintf(json, sizeof(json),
+           "{\"cmd\":\"remote_hello\",\"id\":\"%s\",\"name\":\"%s\",\"board\":\"m5stickc\",\"firmware\":\"%s\","
+           "\"inputs\":\"%s\",\"grove\":\"%s\",\"ip\":\"%s\",\"rssi\":\"%d\",\"battery_mv\":\"%u\","
+           "\"battery_percent\":\"%d\",\"minutes_left\":\"%d\",\"usb\":\"%s\",\"charging\":\"%s\",\"stay_awake\":\"%s\"}",
+           stickId, APERTAR_REMOTE_NAME, REMOTE_FIRMWARE, inputsFor(grove), groveReport(grove),
+           WiFi.localIP().toString().c_str(), WiFi.RSSI(), b.mv, batteryPercentOf(b.mv), minutesLeftOf(b),
+           b.usb ? "true" : "false", b.charging ? "true" : "false", stayAwakeNow ? "true" : "false");
+  String error, reply;
+  const bool ok = postCommand(json, error, &reply);
+  if (!ok) {
+    String lower = error;
+    lower.toLowerCase();
+    if (lower.indexOf("unknown") >= 0 || lower.indexOf("unsupported") >= 0) {
+      portENTER_CRITICAL(&sharedMux);
+      if (shared.mode != Mode::BuiltIn) ++shared.changeSeq;
+      shared.mode = Mode::BuiltIn;
+      shared.used = true;
+      shared.tally = APERTAR_TALLY != 0;
+      portEXIT_CRITICAL(&sharedMux);
+      Serial.println("camera has no remote settings: built-in buttons");
+      return true;
+    }
+    return error != "NO CAMERA" && !error.startsWith("ERROR");
   }
+  StateScan s;
+  s.recording = jsonBool(reply, "recording");
+  s.standby = jsonBool(reply, "standby");
+  s.peaking = jsonBool(reply, "focus_peaking_enabled");
+  String name, groveName;
+  const bool hasName = jsonString(reply, "name", name);
+  const bool hasGrove = jsonString(reply, "grove", groveName);
+  const int used = jsonBool(reply, "used");
+  const int tally = jsonBool(reply, "tally");
+  const int stayAwake = jsonBool(reply, "stay_awake");
+  const int napOk = jsonBool(reply, "nap");
+  portENTER_CRITICAL(&sharedMux);
+  bool changed = shared.mode != Mode::Managed;
+  shared.mode = Mode::Managed;
+  if (used >= 0 && shared.used != (used == 1)) { shared.used = used == 1; changed = true; }
+  if (tally >= 0) shared.tally = tally == 1;
+  if (stayAwake >= 0) shared.stayAwake = stayAwake == 1;
+  if (napOk >= 0) shared.napAllowed = napOk == 1;
+  if (hasName && name != shared.name) {
+    strncpy(shared.name, name.c_str(), sizeof(shared.name) - 1);
+    shared.name[sizeof(shared.name) - 1] = 0;
+    changed = true;
+  }
+  if (hasGrove) shared.grove = groveFromName(groveName, shared.grove);
+  shared.lastReportMs = millis();
+  if (changed) ++shared.changeSeq;
+  portEXIT_CRITICAL(&sharedMux);
+  noteContact(s);
+  return true;
+}
+
+void sendHello() { sendHelloOk(); }
+
+// The camera stopped answering: search again (the next camera may be another build).
+void markLost() {
+  cameraIpKnown = false;
+  portENTER_CRITICAL(&sharedMux);
+  if (shared.camera) ++shared.changeSeq;
+  shared.camera = false;
+  shared.mode = Mode::Unknown;
+  portEXIT_CRITICAL(&sharedMux);
+}
+
+// Built-in mode: the first firmware's buttons, from a fresh /api/state read.
+void runBuiltIn(Action action) {
+  if (action == Action::None || action == Action::BatteryScreen) return;  // battery: the UI task shows it
   setBusy(true);
   StateScan s;
   if (!getState(cameraIp, s, action == Action::PeakingToggle)) {
@@ -638,13 +906,62 @@ void runAction(Action action) {
   setBusy(false);
 }
 
-WebServer statusServer(80);
-
-int batteryPercentOf(uint16_t mv) {
-  if (mv == 0) return -1;
-  const int p = (static_cast<int>(mv) - BATTERY_EMPTY_MV) * 100 / (BATTERY_FULL_MV - BATTERY_EMPTY_MV);
-  return p < 0 ? 0 : (p > 100 ? 100 : p);
+// Managed mode: Core looks the input up under the stick's name and runs it. The reply may carry a short
+// text for the screen ("text") and a stick-side action ("local":"battery").
+void runManaged(const InputEvent &e) {
+  char json[200];
+  if (e.kind == InputKind::Gesture)
+    snprintf(json, sizeof(json), "{\"cmd\":\"remote_input\",\"id\":\"%s\",\"input\":\"%s\",\"gesture\":\"%s\"}", stickId,
+             e.input, GESTURE_NAMES[static_cast<int>(e.gesture)]);
+  else if (e.kind == InputKind::Turn)
+    snprintf(json, sizeof(json), "{\"cmd\":\"remote_input\",\"id\":\"%s\",\"input\":\"%s\",\"gesture\":\"%s\",\"steps\":\"%d\"}",
+             stickId, e.input, e.amount >= 0 ? "cw" : "ccw", abs(e.amount));
+  else
+    snprintf(json, sizeof(json), "{\"cmd\":\"remote_input\",\"id\":\"%s\",\"input\":\"%s\",\"value\":\"%d\"}", stickId,
+             e.input, e.amount);
+  const bool quiet = e.kind != InputKind::Gesture;  // turns and pots: no "..." on the screen
+  if (!quiet) setBusy(true);
+  String error, reply;
+  const bool ok = postCommand(json, error, &reply);
+  String text, local;
+  if (ok && jsonString(reply, "local", local) && local == "battery") {
+    portENTER_CRITICAL(&sharedMux);
+    ++shared.batterySeq;
+    portEXIT_CRITICAL(&sharedMux);
+  }
+  if (!ok)
+    setMessage(upper(error).c_str());
+  else if (jsonString(reply, "text", text) && text.length() > 0)
+    setMessage(upper(text).c_str());
+  sendHello();  // the state after the action
+  if (!quiet) setBusy(false);
 }
+
+void handleInput(const InputEvent &e) {
+  if (e.kind == InputKind::Refresh) {
+    if (snapshot().mode == Mode::BuiltIn) {
+      StateScan s;
+      if (getState(cameraIp, s, true)) noteContact(s);
+    } else {
+      sendHello();
+    }
+    return;
+  }
+  if (snapshot().mode == Mode::Unknown) sendHello();
+  const RemoteState s = snapshot();
+  if (s.mode == Mode::BuiltIn) {
+    runBuiltIn(builtInAction(e));
+  } else if (s.mode == Mode::Managed) {
+    if (s.used)
+      runManaged(e);
+    else if (e.kind == InputKind::Gesture)
+      setMessage("NAME IT IN WEBUI");
+  } else {
+    setMessage("NO CAMERA");
+  }
+}
+
+WebServer statusServer(80);
 
 // GET /status: the remote's own state as JSON, for a person or for Apertar.
 void serveStatus() {
@@ -653,28 +970,35 @@ void serveStatus() {
   const RemoteState st = shared;
   portEXIT_CRITICAL(&sharedMux);
   const int pct = batteryPercentOf(b.mv);
-  const int minutes = (!b.usb && b.maAvg > 1.0f && pct >= 0) ? static_cast<int>(BATTERY_CAPACITY_MAH * pct / 100.0f / b.maAvg * 60.0f) : -1;
-  char json[480];
+  static const char *const kModes[] = {"unknown", "managed", "built-in"};
+  char json[720];
   snprintf(json, sizeof(json),
-           "{\"device\":\"apertar-remote\",\"board\":\"m5stickc\",\"battery_mv\":%u,\"battery_percent\":%d,"
-           "\"discharge_ma\":%.1f,\"discharge_ma_avg60\":%.1f,\"minutes_left\":%d,\"usb\":%s,\"charging\":%s,"
-           "\"uptime_s\":%lu,\"light_sleep\":\"%s\",\"screen\":%s,\"rssi\":%d,\"camera\":%s,\"recording\":%s}",
-           b.mv, pct, b.ma, b.maAvg, minutes, b.usb ? "true" : "false", b.charging ? "true" : "false",
+           "{\"device\":\"apertar-remote\",\"board\":\"m5stickc\",\"firmware\":\"%s\",\"id\":\"%s\",\"name\":\"%s\","
+           "\"mode\":\"%s\",\"used\":%s,\"tally\":%s,\"grove\":\"%s\",\"inputs\":\"%s\",\"battery_mv\":%u,"
+           "\"battery_percent\":%d,\"discharge_ma\":%.1f,\"discharge_ma_avg60\":%.1f,\"minutes_left\":%d,\"usb\":%s,"
+           "\"charging\":%s,\"uptime_s\":%lu,\"light_sleep\":\"%s\",\"screen\":%s,\"rssi\":%d,\"camera\":%s,"
+           "\"recording\":%s,\"stay_awake\":%s,\"naps\":%lu}",
+           REMOTE_FIRMWARE, stickId, st.name, kModes[static_cast<int>(st.mode)], st.used ? "true" : "false",
+           st.tally ? "true" : "false", groveReport(st.grove), inputsFor(st.grove), b.mv, pct, b.ma,
+           b.maAvg, minutesLeftOf(b), b.usb ? "true" : "false", b.charging ? "true" : "false",
            static_cast<unsigned long>(millis() / 1000), lightSleepStatus, screenIsOn ? "true" : "false", WiFi.RSSI(),
-           st.camera ? "true" : "false", st.recording ? "true" : "false");
+           st.camera ? "true" : "false", st.recording ? "true" : "false", st.stayAwake ? "true" : "false",
+           static_cast<unsigned long>(napCount));
   statusServer.send(200, "application/json", json);
 }
 
 void networkTask(void *) {
   WiFi.mode(WIFI_STA);
-  WiFi.setHostname("apertar-remote");
-  // Max modem sleep: the radio wakes every few beacons. Automatic light sleep needs CONFIG_PM_ENABLE,
-  // which the prebuilt Arduino cores (M5Stack 2.1.4, Espressif 3.3.10) leave out.
-  WiFi.setSleep(WIFI_PS_MAX_MODEM);
+  WiFi.setHostname(APERTAR_REMOTE_NAME);
+  // Min modem sleep: the radio wakes at every DTIM beacon. Max modem sleep (wake every few beacons) with a
+  // stick silent between reports crashed the Pi 5's Wi-Fi firmware in hotspot mode three times in 12 minutes
+  // on 2026-12-14 (brcmf_fw_crashed, BCM43455 7.45.265); firmware 1, polling every second, had none in a week.
+  // Automatic light sleep needs CONFIG_PM_ENABLE, which the prebuilt Arduino cores leave out.
+  WiFi.setSleep(WIFI_PS_MIN_MODEM);
   wifiMulti.addAP(APERTAR_WIFI_SSID, APERTAR_WIFI_PASSWORD);
   if (strlen(APERTAR_WIFI2_SSID) > 0) wifiMulti.addAP(APERTAR_WIFI2_SSID, APERTAR_WIFI2_PASSWORD);
 
-  uint32_t lastFast = 0, lastState = 0, lastFind = 0;
+  uint32_t lastFast = 0, lastState = 0, lastFind = 0, lastReport = 0;
   for (;;) {
     if (wifiMulti.run(8000) != WL_CONNECTED) {
       if (wasConnected) Serial.println("Wi-Fi lost");
@@ -684,8 +1008,9 @@ void networkTask(void *) {
       shared.wifi = false;
       shared.camera = false;
       portEXIT_CRITICAL(&sharedMux);
-      Action dropped;
-      while (xQueueReceive(actionQueue, &dropped, 0) == pdTRUE) setMessage("NO WIFI");
+      InputEvent dropped;
+      while (xQueueReceive(actionQueue, &dropped, 0) == pdTRUE)
+        if (dropped.kind == InputKind::Gesture) setMessage("NO WIFI");
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
     }
@@ -694,7 +1019,7 @@ void networkTask(void *) {
       Serial.printf("Wi-Fi %s, ip %s, gateway %s\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(),
                     WiFi.gatewayIP().toString().c_str());
       MDNS.end();
-      MDNS.begin("apertar-remote");
+      MDNS.begin(APERTAR_REMOTE_NAME);
       portENTER_CRITICAL(&sharedMux);
       shared.wifi = true;
       portEXIT_CRITICAL(&sharedMux);
@@ -709,27 +1034,62 @@ void networkTask(void *) {
         lastFind = millis();
         cameraIpKnown = findCamera();
         Serial.printf("camera %s\n", cameraIpKnown ? cameraIp.toString().c_str() : "not found");
+        if (cameraIpKnown) {
+          sendHello();
+          lastReport = millis();
+        }
       }
-      Action dropped;
-      if (!cameraIpKnown && xQueueReceive(actionQueue, &dropped, pdMS_TO_TICKS(200)) == pdTRUE)
+      InputEvent dropped;
+      if (!cameraIpKnown && xQueueReceive(actionQueue, &dropped, pdMS_TO_TICKS(200)) == pdTRUE &&
+          dropped.kind == InputKind::Gesture)
         setMessage("NO CAMERA");
       continue;
     }
 
     const RemoteState now = snapshot();
-    const bool active = now.recording || now.busy || millis() - now.messageAtMs < SCREEN_ON_MS;
-    const uint32_t fastEvery = active ? FAST_POLL_ACTIVE_MS : FAST_POLL_IDLE_MS;
-    const uint32_t nextFast = lastFast + fastEvery;
+    portENTER_CRITICAL(&sharedMux);
+    const bool screenLit = screenIsOn;
+    portEXIT_CRITICAL(&sharedMux);
+    // Live only while someone looks or the tally needs it; otherwise quiet until the next report or press.
+    const bool live = screenLit || now.busy || (now.tally && now.used);
     const uint32_t t = millis();
-    const uint32_t wait = nextFast > t ? nextFast - t : 0;
-    Action action;
-    if (xQueueReceive(actionQueue, &action, pdMS_TO_TICKS(wait)) == pdTRUE) {
-      runAction(action);
+    uint32_t wait;
+    if (live) {
+      const uint32_t every = screenLit || now.recording ? FAST_POLL_ACTIVE_MS : FAST_POLL_IDLE_MS;
+      wait = lastFast + every > t ? lastFast + every - t : 0;
+    } else {
+      wait = lastReport + REPORT_EVERY_MS > t ? lastReport + REPORT_EVERY_MS - t : 0;
+    }
+    InputEvent input;
+    if (!live) {
+      portENTER_CRITICAL(&sharedMux);
+      shared.netIdle = true;
+      portEXIT_CRITICAL(&sharedMux);
+    }
+    const bool got = xQueueReceive(actionQueue, &input, pdMS_TO_TICKS(wait)) == pdTRUE;
+    portENTER_CRITICAL(&sharedMux);
+    shared.netIdle = false;
+    portEXIT_CRITICAL(&sharedMux);
+    if (got) {
+      handleInput(input);
       lastFast = lastState = millis();
+      if (now.mode == Mode::Managed) lastReport = millis();  // runManaged ended with a hello
       continue;
     }
     lastFast = millis();
-    if (bufferRouteMissing || millis() - lastState >= STATE_POLL_MS) {
+    const bool reportDue = millis() - lastReport >= REPORT_EVERY_MS;
+    if (now.mode != Mode::BuiltIn && (reportDue || (screenLit && millis() - lastState >= STATE_POLL_MS))) {
+      // remote_hello: the battery report (every REPORT_EVERY_MS), and name/use/state while the screen is on.
+      lastReport = lastState = millis();
+      if (!sendHelloOk()) markLost();
+    } else if (!live) {
+      if (reportDue) {
+        // Built-in mode has nowhere to report to: just check the camera is still there.
+        lastReport = millis();
+        StateScan s;
+        if (getState(cameraIp, s, false)) noteContact(s); else markLost();
+      }
+    } else if (now.mode == Mode::BuiltIn && (bufferRouteMissing || (screenLit && millis() - lastState >= STATE_POLL_MS))) {
       lastState = millis();
       StateScan s;
       if (getState(cameraIp, s, true)) noteContact(s);
@@ -743,13 +1103,15 @@ void networkTask(void *) {
         noteContact(s);
       }
     }
-    portENTER_CRITICAL(&sharedMux);
-    if (shared.camera && millis() - shared.lastContactMs > CONTACT_LOST_MS) {
-      shared.camera = false;
-      ++shared.changeSeq;
+    if (live) {
+      portENTER_CRITICAL(&sharedMux);
+      if (shared.camera && millis() - shared.lastContactMs > CONTACT_LOST_MS) {
+        shared.camera = false;
+        ++shared.changeSeq;
+      }
+      portEXIT_CRITICAL(&sharedMux);
+      if (!snapshot().camera && millis() - snapshot().lastContactMs > CONTACT_LOST_MS * 3) markLost();
     }
-    portEXIT_CRITICAL(&sharedMux);
-    if (!snapshot().camera && millis() - snapshot().lastContactMs > CONTACT_LOST_MS * 3) cameraIpKnown = false;
   }
 }
 
@@ -841,10 +1203,7 @@ int minutesLeft() {
   portENTER_CRITICAL(&sharedMux);
   const BatteryFacts b = battery;
   portEXIT_CRITICAL(&sharedMux);
-  const int pct = batteryPercent(b.mv);
-  if (b.usb || pct < 0) return -1;
-  if (b.maAvg > 1.0f) return static_cast<int>(BATTERY_CAPACITY_MAH * pct / 100.0f / b.maAvg * 60.0f);
-  return pct < 15 ? LOW_BATTERY_MINUTES : -1;
+  return minutesLeftOf(b);
 }
 
 void drawMain(const RemoteState &s) {
@@ -864,6 +1223,7 @@ void drawMain(const RemoteState &s) {
   if (!configured()) { big = "EDIT CFG"; bigColor = COLOR_ORANGE; }
   else if (!s.wifi) { big = "NO WIFI"; bigColor = COLOR_ORANGE; }
   else if (!s.camera) { big = "NO CAMERA"; bigColor = COLOR_ORANGE; }
+  else if (s.mode == Mode::Managed && !s.used) { big = "NEW"; bigColor = COLOR_ORANGE; }
   else if (s.standby) { big = "STANDBY"; bigColor = COLOR_GREY; }
   else if (s.recording) { big = "REC"; bigColor = COLOR_WHITE; bg = COLOR_RED; }
   else { big = "READY"; bigColor = COLOR_GREEN; }
@@ -876,12 +1236,22 @@ void drawMain(const RemoteState &s) {
   char lowText[16] = "";
   if (low) snprintf(lowText, sizeof(lowText), "BATT %dMIN", left);
 
-  const String key = String(big) + "|" + bottom + "|" + lowText + (s.peaking ? "P" : "");
+  const String label = upper(String(s.name));
+  const bool unused = s.mode == Mode::Managed && !s.used;
+  const String key = String(big) + "|" + bottom + "|" + lowText + "|" + label + (s.peaking ? "P" : "");
   if (key == lastDrawn) return;
   lastDrawn = key;
 
   screen.fill(bg);
-  screen.text(4, 4, "APERTAR", bg == COLOR_RED ? COLOR_WHITE : COLOR_GREY, 1);
+  screen.text(4, 4, label.c_str(), bg == COLOR_RED ? COLOR_WHITE : COLOR_GREY, 1);
+  if (unused) {
+    // A stick the camera has no name for: say so, with the id the WebUI lists it under.
+    if (low) screen.text(160 - static_cast<int16_t>(strlen(lowText)) * 4 - 4, 4, lowText, COLOR_RED, 1);
+    screen.centred(16, big, bigColor, 5);
+    screen.centred(48, (String("ID ") + upper(String(stickId))).c_str(), COLOR_GREY, 1);
+    screen.centred(62, showMessage ? s.message : "NAME IN WEBUI", COLOR_WHITE, 2);
+    return;
+  }
   if (low) screen.text(160 - static_cast<int16_t>(strlen(lowText)) * 4 - 4, 4, lowText, bg == COLOR_RED ? COLOR_WHITE : COLOR_RED, 1);
   const uint8_t scale = strlen(big) <= 5 ? 5 : 3;
   screen.centred(scale == 5 ? 22 : 28, big, bigColor, scale);
@@ -922,6 +1292,334 @@ void enableAutoLightSleep() {
   Serial.flush();
 }
 
+// ---------------------------------------------------------------- Grove port (UI task)
+
+GestureButton groveButton1(GROVE_PIN_1);
+GestureButton groveButton2(GROVE_PIN_2);
+Grove groveApplied = Grove::None;
+int potSent[2] = {-1000, -1000};
+float potAvg[2] = {-1, -1};
+uint32_t potLastSendMs = 0;
+
+// Quadrature decoding on both edges of both pins: +1 / -1 per valid transition, 4 per detent.
+constexpr int ENCODER_TRANSITIONS_PER_DETENT = 4;
+volatile int32_t encoderTransitions = 0;
+volatile uint8_t encoderLast = 0;
+int32_t encoderTaken = 0;
+
+void IRAM_ATTR encoderIsr() {
+  static const int8_t kTable[16] = {0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0};
+  const uint8_t now = (digitalRead(GROVE_PIN_1) << 1) | digitalRead(GROVE_PIN_2);
+  encoderTransitions += kTable[(encoderLast << 2) | now];
+  encoderLast = now;
+}
+
+// Adafruit NeoRotary 4 (Quad Rotary Encoder with NeoPixels) over seesaw I2C, as Core's NeoRotary4Input.cpp:
+// hardware ID 0x87 at 0x00/0x01, encoder delta at 0x11/0x40+n (big-endian int32, cleared on read), buttons on
+// seesaw pins 12, 14, 17, 9 (GPIO bulk read 0x01/0x04, low = pressed).
+class NeoRotary {
+ public:
+  static constexpr uint8_t kAddress = 0x49;
+
+  void beginBus() {
+    if (busUp_) return;
+    Wire.begin(GROVE_PIN_1, GROVE_PIN_2, 100000);  // SDA yellow G32, SCL white G33
+    Wire.setTimeOut(20);
+    busUp_ = true;
+  }
+
+  void endBus() {
+    if (!busUp_) return;
+    Wire.end();
+    busUp_ = false;
+    attached_ = false;
+  }
+
+  // Look for the board (call every few seconds while it is missing). True when it answers and is set up.
+  bool probe() {
+    beginBus();
+    uint8_t id = 0;
+    if (!read(0x00, 0x01, &id, 1) || id != 0x87) return false;
+    uint8_t mask[4] = {0, 0, 0, 0};
+    uint32_t m = 0;
+    for (const uint8_t pin : kPins) m |= 1UL << pin;
+    mask[0] = m >> 24; mask[1] = m >> 16; mask[2] = m >> 8; mask[3] = m;
+    if (!write(0x01, 0x03, mask, 4) || !write(0x01, 0x0b, mask, 4) || !write(0x01, 0x05, mask, 4)) return false;
+    for (int i = 0; i < 4; ++i) {
+      int32_t ignored;
+      delta(i, ignored);  // start from zero
+    }
+    uint32_t bits = 0;
+    readButtons(bits);
+    for (int i = 0; i < 4; ++i) buttons_[i].beginWith(!(bits & (1UL << kPins[i])));
+    if (APERTAR_NEO_INT_PIN >= 0) {
+      // INT goes low on a push or a turn, so the stick can nap and wake on the knob (wire INT to the pin).
+      write(0x01, 0x08, mask, 4);  // GPIO INTENSET: the four pushes
+      const uint8_t on = 0x01;
+      for (uint8_t i = 0; i < 4; ++i) write(0x11, static_cast<uint8_t>(0x10 | i), &on, 1);  // ENCODER INTENSET
+      pinMode(APERTAR_NEO_INT_PIN, INPUT);
+    }
+    failures_ = 0;
+    attached_ = true;
+    return true;
+  }
+
+  bool attached() const { return attached_; }
+
+  // One poll: turns and push gestures to the queue. Three failed reads in a row: the board is gone.
+  void poll() {
+    if (!attached_) return;
+    bool ok = true;
+    for (int i = 0; i < 4 && ok; ++i) {
+      int32_t d = 0;
+      ok = delta(i, d);
+      if (ok && d != 0) {
+        InputEvent e{};
+        snprintf(e.input, sizeof(e.input), "enc%d", i);
+        e.kind = InputKind::Turn;
+        e.amount = static_cast<int16_t>(constrain(d, -100, 100));
+        xQueueSend(actionQueue, &e, 0);
+      }
+    }
+    uint32_t bits = 0;
+    if (ok) ok = readButtons(bits);
+    if (!ok) {
+      if (++failures_ >= 3) attached_ = false;
+      return;
+    }
+    failures_ = 0;
+    if (APERTAR_NEO_INT_PIN >= 0) {
+      uint8_t flags[4];
+      read(0x01, 0x0a, flags, 4);  // GPIO INTFLAG: reading clears it, INT goes high again
+    }
+    for (int i = 0; i < 4; ++i) {
+      Gesture fired[3];
+      const int n = buttons_[i].update(!(bits & (1UL << kPins[i])), fired);
+      for (int k = 0; k < n; ++k) {
+        char name[6];
+        snprintf(name, sizeof(name), "enc%d", i);
+        onGesture(name, fired[k]);
+      }
+    }
+  }
+
+  void (*onGesture)(const char *input, Gesture g) = nullptr;
+
+ private:
+  static constexpr uint8_t kPins[4] = {12, 14, 17, 9};
+
+  bool write(uint8_t base, uint8_t reg, const uint8_t *data, size_t n) {
+    Wire.beginTransmission(kAddress);
+    Wire.write(base);
+    Wire.write(reg);
+    Wire.write(data, n);
+    return Wire.endTransmission() == 0;
+  }
+  bool read(uint8_t base, uint8_t reg, uint8_t *out, size_t n) {
+    Wire.beginTransmission(kAddress);
+    Wire.write(base);
+    Wire.write(reg);
+    if (Wire.endTransmission() != 0) return false;
+    delayMicroseconds(1000);  // seesaw needs a moment between the register write and the read
+    if (Wire.requestFrom(static_cast<int>(kAddress), static_cast<int>(n)) != static_cast<int>(n)) return false;
+    for (size_t i = 0; i < n; ++i) out[i] = Wire.read();
+    return true;
+  }
+  bool delta(int encoder, int32_t &out) {
+    uint8_t b[4];
+    if (!read(0x11, static_cast<uint8_t>(0x40 | encoder), b, 4)) return false;
+    out = static_cast<int32_t>((uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) | (uint32_t(b[2]) << 8) | b[3]);
+    return true;
+  }
+  bool readButtons(uint32_t &bits) {
+    uint8_t b[4];
+    if (!read(0x01, 0x04, b, 4)) return false;
+    bits = (uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) | (uint32_t(b[2]) << 8) | b[3];
+    return true;
+  }
+
+  GestureButton buttons_[4] = {GestureButton(-1), GestureButton(-1), GestureButton(-1), GestureButton(-1)};
+  bool busUp_ = false, attached_ = false;
+  int failures_ = 0;
+};
+constexpr uint8_t NeoRotary::kPins[4];
+
+// Gestures from the NeoRotary 4 pushes wait here for the loop, which handles them like the stick's buttons.
+struct PendingGesture { char input[6]; Gesture gesture; };
+PendingGesture neoPending[8];
+int neoPendingCount = 0;
+void neoGesture(const char *input, Gesture g) {
+  if (neoPendingCount >= 8) return;
+  strncpy(neoPending[neoPendingCount].input, input, sizeof(neoPending[0].input) - 1);
+  neoPending[neoPendingCount].input[sizeof(neoPending[0].input) - 1] = 0;
+  neoPending[neoPendingCount++].gesture = g;
+}
+
+NeoRotary neo;
+uint32_t neoLastProbeMs = 0, neoLastPollMs = 0;
+constexpr uint32_t NEO_PROBE_MS = 3000;
+constexpr uint32_t NEO_POLL_MS = 30;
+
+void applyGrove(Grove g) {
+  if (g == groveApplied) return;
+  neo.endBus();
+  neoAttached = false;
+  if (groveApplied == Grove::Encoder) {
+    detachInterrupt(digitalPinToInterrupt(GROVE_PIN_1));
+    detachInterrupt(digitalPinToInterrupt(GROVE_PIN_2));
+  }
+  pinMode(GROVE_PIN_1, INPUT);
+  pinMode(GROVE_PIN_2, INPUT);
+  potSent[0] = potSent[1] = -1000;
+  potAvg[0] = potAvg[1] = -1;
+  switch (g) {
+    case Grove::Buttons:
+      pinMode(GROVE_PIN_1, INPUT_PULLUP);
+      pinMode(GROVE_PIN_2, INPUT_PULLUP);
+      groveButton1.begin();
+      groveButton2.begin();
+      break;
+    case Grove::Pot:
+    case Grove::Pots:
+      analogReadResolution(12);
+      analogSetPinAttenuation(GROVE_PIN_1, ADC_11db);  // full 0..3.3 V
+      analogSetPinAttenuation(GROVE_PIN_2, ADC_11db);
+      break;
+    case Grove::Auto:
+    case Grove::NeoRotary4:
+      neoLastProbeMs = 0;  // look at once
+      break;
+    case Grove::Encoder:
+      pinMode(GROVE_PIN_1, INPUT_PULLUP);
+      pinMode(GROVE_PIN_2, INPUT_PULLUP);
+      encoderLast = (digitalRead(GROVE_PIN_1) << 1) | digitalRead(GROVE_PIN_2);
+      encoderTransitions = 0;
+      encoderTaken = 0;
+      attachInterrupt(digitalPinToInterrupt(GROVE_PIN_1), encoderIsr, CHANGE);
+      attachInterrupt(digitalPinToInterrupt(GROVE_PIN_2), encoderIsr, CHANGE);
+      break;
+    default:
+      break;
+  }
+  groveApplied = g;
+  Serial.printf("grove: %s\n", GROVE_NAMES[static_cast<int>(g)]);
+}
+
+void queueInput(const InputEvent &e) {
+  if (xQueueSend(actionQueue, &e, 0) != pdTRUE && e.kind == InputKind::Gesture) setMessage("BUSY");
+}
+
+// Turns and pot moves, for the network task. Pots: averaged, sent on a move past the deadband, at most
+// every POT_SEND_MS (the newest value wins). Encoder: whole detents since the last send.
+void pollGrove() {
+  if (groveApplied == Grove::Auto || groveApplied == Grove::NeoRotary4) {
+    const bool was = neoAttached;
+    if (!neo.attached() && (neoLastProbeMs == 0 || millis() - neoLastProbeMs >= NEO_PROBE_MS)) {
+      neoLastProbeMs = millis();
+      neo.probe();
+    }
+    if (neo.attached() && millis() - neoLastPollMs >= NEO_POLL_MS) {
+      neoLastPollMs = millis();
+      neo.poll();
+    }
+    neoAttached = neo.attached();
+    if (neoAttached != was) {
+      Serial.printf("NeoRotary 4 %s\n", neoAttached ? "attached" : "gone");
+      const InputEvent refresh{"", InputKind::Refresh, Gesture::Press, 0};  // tell the camera now
+      xQueueSend(actionQueue, &refresh, 0);
+    }
+    return;
+  }
+  if (groveApplied == Grove::Pot || groveApplied == Grove::Pots) {
+    const int count = groveApplied == Grove::Pots ? 2 : 1;
+    for (int i = 0; i < count; ++i) {
+      const int pin = (groveApplied == Grove::Pot || i == 1) ? GROVE_PIN_2 : GROVE_PIN_1;
+      const float raw = analogRead(pin);
+      potAvg[i] = potAvg[i] < 0 ? raw : potAvg[i] + (raw - potAvg[i]) * 0.25f;
+    }
+    if (millis() - potLastSendMs < POT_SEND_MS) return;
+    for (int i = 0; i < count; ++i) {
+      const int value = static_cast<int>(potAvg[i] + 0.5f);
+      if (abs(value - potSent[i]) < POT_DEADBAND) continue;
+      InputEvent e{};
+      snprintf(e.input, sizeof(e.input), "pot%d", i);
+      e.kind = InputKind::Value;
+      e.amount = static_cast<int16_t>(value);
+      if (xQueueSend(actionQueue, &e, 0) == pdTRUE) {
+        potSent[i] = value;
+        potLastSendMs = millis();
+      }
+    }
+  } else if (groveApplied == Grove::Encoder) {
+    const int32_t detents = encoderTransitions / ENCODER_TRANSITIONS_PER_DETENT;
+    const int32_t steps = detents - encoderTaken;
+    if (steps == 0) return;
+    InputEvent e{};
+    strcpy(e.input, "enc0");
+    e.kind = InputKind::Turn;
+    e.amount = static_cast<int16_t>(constrain(steps, -100, 100));
+    if (xQueueSend(actionQueue, &e, 0) == pdTRUE) encoderTaken += e.amount;
+  }
+}
+
+// Light-sleep naps, opt-in (APERTAR_NAP or the camera's "nap"): REC must fire at once, and a nap drops Wi-Fi.
+// Manual light sleep (the prebuilt core allows it, unlike the automatic kind). Only with the screen off for
+// NAP_AFTER_MS, nothing in flight, no tally to keep and stay awake off. Wakes on button A or B, a direct
+// Grove encoder or buttons (any level change), a NeoRotary 4 with INT wired, or the timer at the next report.
+// Pots cannot wake it: with pots, or a NeoRotary 4 without INT, it stays awake. Wi-Fi does not stay joined
+// while the chip sleeps, so the first request after a nap may wait for it to rejoin (about 2 s).
+
+bool mayNap(const RemoteState &s) {
+  if (!s.napAllowed || screenOn || s.stayAwake || !s.netIdle || s.busy) return false;
+  if (millis() - lastActivityMs < SCREEN_ON_MS + NAP_AFTER_MS) return false;
+  if (s.tally && s.used && s.recording) return false;
+  if (uxQueueMessagesWaiting(actionQueue) > 0 || buttonA.pressed() || buttonB.pressed()) return false;
+  if (groveApplied == Grove::Pot || groveApplied == Grove::Pots) return false;
+  if (neoAttached && APERTAR_NEO_INT_PIN < 0) return false;
+  return true;
+}
+
+void nap(const RemoteState &s) {
+  const uint32_t sinceReport = millis() - s.lastReportMs;
+  const uint32_t untilReport = sinceReport >= REPORT_EVERY_MS ? 0 : REPORT_EVERY_MS - sinceReport;
+  if (untilReport < 1000) return;  // the report is due: let the network task send it first
+  digitalWrite(REC_LED_PIN, REC_LED_OFF);
+  gpio_wakeup_enable(static_cast<gpio_num_t>(BUTTON_A_PIN), GPIO_INTR_LOW_LEVEL);
+  gpio_wakeup_enable(static_cast<gpio_num_t>(BUTTON_B_PIN), GPIO_INTR_LOW_LEVEL);
+  int levelPins[3] = {-1, -1, -1};
+  if (groveApplied == Grove::Encoder || groveApplied == Grove::Buttons) {
+    levelPins[0] = GROVE_PIN_1;
+    levelPins[1] = GROVE_PIN_2;
+  }
+  if (neoAttached && APERTAR_NEO_INT_PIN >= 0) levelPins[2] = APERTAR_NEO_INT_PIN;
+  for (const int pin : levelPins) {
+    if (pin < 0) continue;
+    // Wake on a change: the level it is not at now (NeoRotary INT: low).
+    const bool high = digitalRead(pin) == HIGH;
+    gpio_wakeup_enable(static_cast<gpio_num_t>(pin), high ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
+  }
+  esp_sleep_enable_gpio_wakeup();
+  esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(untilReport) * 1000ULL);
+  Serial.flush();
+  esp_light_sleep_start();
+  const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  gpio_wakeup_disable(static_cast<gpio_num_t>(BUTTON_A_PIN));
+  gpio_wakeup_disable(static_cast<gpio_num_t>(BUTTON_B_PIN));
+  for (const int pin : levelPins)
+    if (pin >= 0) gpio_wakeup_disable(static_cast<gpio_num_t>(pin));
+  if (groveApplied == Grove::Encoder) {  // gpio_wakeup_enable replaced the pins' interrupt type
+    attachInterrupt(digitalPinToInterrupt(GROVE_PIN_1), encoderIsr, CHANGE);
+    attachInterrupt(digitalPinToInterrupt(GROVE_PIN_2), encoderIsr, CHANGE);
+  }
+  ++napCount;
+  if (cause == ESP_SLEEP_WAKEUP_TIMER) {
+    // The report is due: the network task sends it on its own; the screen stays dark.
+    const InputEvent refresh{"", InputKind::Refresh, Gesture::Press, 0};
+    xQueueSend(actionQueue, &refresh, 0);
+  }
+}
+
 }  // namespace
 
 void setup() {
@@ -934,9 +1632,17 @@ void setup() {
   buttonA.begin();
   buttonB.begin();
   screenOnSinceMs = lastActivityMs = lastCameraSeenMs = millis();
+  const uint64_t mac = ESP.getEfuseMac();  // the Wi-Fi station MAC, low byte first
+  snprintf(stickId, sizeof(stickId), "%02x%02x%02x%02x%02x%02x", static_cast<unsigned>(mac & 0xff),
+           static_cast<unsigned>((mac >> 8) & 0xff), static_cast<unsigned>((mac >> 16) & 0xff),
+           static_cast<unsigned>((mac >> 24) & 0xff), static_cast<unsigned>((mac >> 32) & 0xff),
+           static_cast<unsigned>((mac >> 40) & 0xff));
+  shared.grove = groveFromName(APERTAR_GROVE, Grove::Auto);
+  neo.onGesture = neoGesture;
+  Serial.printf("apertar-remote %s (%s), firmware %s\n", APERTAR_REMOTE_NAME, stickId, REMOTE_FIRMWARE);
   Serial.printf("apertar-remote: wifi '%s', host %s:%d\n", APERTAR_WIFI_SSID, APERTAR_HOST, APERTAR_PORT);
 
-  actionQueue = xQueueCreate(4, sizeof(Action));
+  actionQueue = xQueueCreate(8, sizeof(InputEvent));
   if (configured()) {
     enableAutoLightSleep();
     xTaskCreatePinnedToCore(networkTask, "net", 8192, nullptr, 1, nullptr, 0);
@@ -960,6 +1666,12 @@ void sampleBattery() {
 }
 
 bool lowWarned = false;
+uint32_t lastBatterySeq = 0;
+
+void showBattery() {
+  batteryScreenUntilMs = millis() + BATTERY_SCREEN_MS;
+  lastDrawn = "";
+}
 
 void loop() {
   sampleBattery();
@@ -973,34 +1685,73 @@ void loop() {
       lowWarned = false;  // charged, or back on USB
     }
   }
-  buttonA.tick();
-  buttonB.tick();
+  {
+    portENTER_CRITICAL(&sharedMux);
+    const Grove wanted = shared.grove;
+    portEXIT_CRITICAL(&sharedMux);
+    applyGrove(wanted);
+  }
 
-  Event fired = Event::Count;
-  if (buttonA.takeClick()) fired = Event::AClick;
-  if (buttonB.takeClick()) fired = Event::BClick;
-  if (buttonB.takeLong()) fired = Event::BHold;
-
-  if (fired != Event::Count) {
+  // Front and side buttons, then Grove buttons: every gesture goes to the network task. On a dark screen
+  // the first press of the side button (or a Grove button) only lights it; the front button always acts,
+  // so REC works without looking.
+  struct Source { GestureButton *button; const char *name; bool actsWhenDark; };
+  Source sources[4] = {{&buttonA, "a", true}, {&buttonB, "b", false}, {&groveButton1, "g32", false}, {&groveButton2, "g33", false}};
+  const int sourceCount = groveApplied == Grove::Buttons ? 4 : 2;
+  PendingGesture fired[16];
+  GestureButton *firedFrom[16];
+  bool firedActsWhenDark[16];
+  int firedCount = 0;
+  for (int i = 0; i < sourceCount; ++i) {
+    Gesture g[3];
+    const int n = sources[i].button->tick(g);
+    for (int k = 0; k < n && firedCount < 16; ++k, ++firedCount) {
+      strcpy(fired[firedCount].input, sources[i].name);
+      fired[firedCount].gesture = g[k];
+      firedFrom[firedCount] = sources[i].button;
+      firedActsWhenDark[firedCount] = sources[i].actsWhenDark;
+    }
+  }
+  pollGrove();  // turns and pots go straight to the queue; NeoRotary 4 pushes come back in neoPending
+  for (int i = 0; i < neoPendingCount && firedCount < 16; ++i, ++firedCount) {
+    fired[firedCount] = neoPending[i];
+    firedFrom[firedCount] = nullptr;
+    firedActsWhenDark[firedCount] = false;
+  }
+  neoPendingCount = 0;
+  bool litByThisPress = false;
+  for (int i = 0; i < firedCount; ++i) {
     const bool wasDark = !screenOn;
     wakeScreen();
-    const Action action = EVENT_ACTIONS[static_cast<size_t>(fired)];
-    if (action == Action::BatteryScreen) {
-      batteryScreenUntilMs = millis() + BATTERY_SCREEN_MS;
-      lastDrawn = "";
-    } else if (action != Action::None && !(wasDark && fired != Event::AClick)) {
-      // A dark screen: B only lights it. A always acts, so REC works without looking.
-      batteryScreenUntilMs = 0;
-      if (xQueueSend(actionQueue, &action, 0) != pdTRUE) setMessage("BUSY");
+    if (wasDark) {
+      const InputEvent refresh{"", InputKind::Refresh, Gesture::Press, 0};
+      xQueueSend(actionQueue, &refresh, 0);
     }
+    if ((wasDark || litByThisPress) && !firedActsWhenDark[i]) {
+      if (firedFrom[i]) firedFrom[i]->consume();  // this press only lit the screen
+      litByThisPress = true;
+      continue;
+    }
+    const InputEvent e = gestureEvent(fired[i].input, fired[i].gesture);
+    if (snapshot().mode == Mode::BuiltIn && builtInAction(e) == Action::BatteryScreen) {
+      showBattery();
+      continue;
+    }
+    queueInput(e);
   }
 
   const RemoteState s = snapshot();
-  digitalWrite(REC_LED_PIN, s.camera && s.recording && !s.standby ? REC_LED_ON : REC_LED_OFF);
+  digitalWrite(REC_LED_PIN, s.tally && s.used && s.camera && s.recording && !s.standby ? REC_LED_ON : REC_LED_OFF);
 
+  // A change seen by the network task redraws a lit screen; it leaves a dark screen dark.
   if (s.changeSeq != lastSeq) {
     lastSeq = s.changeSeq;
+    if (screenOn) lastActivityMs = millis();
+  }
+  if (s.batterySeq != lastBatterySeq) {
+    lastBatterySeq = s.batterySeq;
     wakeScreen();
+    showBattery();
   }
   if (s.camera) lastCameraSeenMs = millis();
 
@@ -1020,5 +1771,8 @@ void loop() {
 
   if (configured() && !s.camera && !pmu.usbPower() && millis() - lastCameraSeenMs > DEEP_SLEEP_AFTER_MS) goDeepSleep();
 
-  delay(screenOn ? 10 : 40);  // longer naps with the screen off let the chip light-sleep (PM build)
+  if (mayNap(snapshot()))
+    nap(snapshot());
+  else
+    delay(screenOn ? 10 : 40);
 }
