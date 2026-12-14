@@ -8,6 +8,7 @@ A Wi-Fi remote control for the [Apertar](https://github.com/Apertar-Studio) Rasp
 | **B** (side button) click | Focus peaking on or off (turned on in the colour set in `config.h`, Green by default). |
 | **B** hold | Battery screen: percent, voltage, current draw and time left. |
 | Red LED | Lit while the camera records. |
+| Search screen | At startup and when the connection drops: `LOOKING FOR WIFI` with the network name, host and port, or `LOOKING FOR CAMERA` with the port, and three blue dots filling in turn. Each stick is set up for one camera (`config.h`: network and port), so several cameras can share a set. |
 | Screen | READY / REC / STANDBY / NO CAMERA / NO WIFI, peaking state, the last reply. It turns off after 15 s; a press or a change on the camera turns it on. On a dark screen, A still records and B only lights the screen. |
 
 ## How it works

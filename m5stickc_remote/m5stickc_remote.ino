@@ -100,6 +100,7 @@ constexpr uint16_t COLOR_GREEN = 0x07E0;
 constexpr uint16_t COLOR_YELLOW = 0xFFE0;
 constexpr uint16_t COLOR_GREY = 0x8410;
 constexpr uint16_t COLOR_ORANGE = 0xFD20;
+constexpr uint16_t COLOR_BLUE = 0x3B7F;  // light blue, readable on black
 
 // ---------------------------------------------------------------- events and actions
 
@@ -372,7 +373,7 @@ class StickDisplay {
         {'2', {6, 1, 7, 4, 7}}, {'3', {6, 1, 7, 1, 6}}, {'4', {5, 5, 7, 1, 1}}, {'5', {7, 4, 7, 1, 6}},
         {'6', {3, 4, 6, 5, 2}}, {'7', {7, 1, 2, 4, 4}}, {'8', {7, 5, 7, 5, 7}}, {'9', {2, 5, 3, 1, 6}},
         {'-', {0, 0, 7, 0, 0}}, {':', {0, 2, 0, 2, 0}}, {'.', {0, 0, 0, 0, 2}}, {'/', {1, 1, 2, 4, 4}},
-        {'?', {6, 1, 2, 0, 2}}, {'%', {5, 1, 2, 4, 5}}, {'+', {0, 2, 7, 2, 0}}, {'!', {2, 2, 2, 0, 2}},
+        {'?', {6, 1, 2, 0, 2}}, {'%', {5, 1, 2, 4, 5}}, {'+', {0, 2, 7, 2, 0}}, {'!', {2, 2, 2, 0, 2}}, {'_', {0, 0, 0, 0, 7}}, {'#', {5, 7, 5, 7, 5}},
     };
     memset(r, 0, 5);
     const char c = static_cast<char>(toupper(static_cast<unsigned char>(in)));
@@ -811,7 +812,37 @@ void drawBatteryScreen() {
   screen.text(160 - static_cast<int16_t>(strlen(line3)) * 4 - 4, 70, line3, COLOR_GREY, 1);
 }
 
+// Searching: which network and port this stick belongs to, and three blue dots filling in turn.
+// Each stick is set up for one camera (its hotspot name and WebUI port), so the screen says which.
+void drawSearch(const char *title, const String &line1, const String &line2) {
+  const uint8_t phase = (millis() / 400) % 4;  // 0..3 dots lit
+  const String key = String("S") + title + line1 + line2 + phase;
+  if (key == lastDrawn) return;
+  const bool full = lastDrawn.length() == 0 || lastDrawn[0] != 'S' ||
+                    lastDrawn.substring(0, lastDrawn.length() - 1) != key.substring(0, key.length() - 1);
+  lastDrawn = key;
+  if (full) {
+    screen.fill(COLOR_BLACK);
+    screen.text(4, 4, "APERTAR", COLOR_GREY, 1);
+    screen.centred(16, title, COLOR_WHITE, 2);
+    screen.centred(34, line1.c_str(), COLOR_BLUE, 2);
+    screen.centred(52, line2.c_str(), COLOR_GREY, 1);
+  }
+  for (uint8_t i = 0; i < 3; ++i) screen.rect(62 + i * 14, 64, 8, 8, i < phase ? COLOR_BLUE : COLOR_BLACK);
+}
+
 void drawMain(const RemoteState &s) {
+  if (configured() && !s.wifi) {
+    String ssid = APERTAR_WIFI_SSID;
+    if (strlen(APERTAR_WIFI2_SSID) > 0) ssid += String(" / ") + APERTAR_WIFI2_SSID;
+    if (ssid.length() > 19) ssid = ssid.substring(0, 19);
+    drawSearch("LOOKING FOR WIFI", ssid, String(APERTAR_HOST) + " PORT " + String(APERTAR_PORT));
+    return;
+  }
+  if (configured() && !s.camera) {
+    drawSearch("LOOKING FOR CAMERA", String("PORT ") + String(APERTAR_PORT), String("ON ") + WiFi.SSID());
+    return;
+  }
   const char *big;
   uint16_t bigColor, bg = COLOR_BLACK;
   if (!configured()) { big = "EDIT CFG"; bigColor = COLOR_ORANGE; }
