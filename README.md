@@ -44,41 +44,34 @@ The camera owns the setup: a stick is **in use** once the camera has a name for 
 
 ## Power
 
-- Wi-Fi stays joined in min modem sleep, so a press reaches the camera at once (the reply within about 0.3 s).
+- **Light sleep, Wi-Fi kept** (the PlatformIO build): once on the Wi-Fi, the chip light-sleeps between the hotspot's beacons and stays joined. Buttons, knobs and pots are read every 40 ms with the screen off.
+- **Fast on a press:** a press (or a lit screen) turns Wi-Fi power saving off for 3 s, so the hotspot passes packets straight through. Measured 2026-12-14 on the camera: a press on a dark screen got Core's answer in 51 ms, presses on a lit screen in 40-63 ms. One press in about ten took 1.05 s: a lost packet (the 1 s TCP retry).
 - Quiet between reports: with the screen off and the tally off, the stick sends nothing until the next report (1 minute) or a press. With the tally on, it reads the record state once a second.
-- **Naps** (opt-in, `APERTAR_NAP` or the camera's `nap`): light sleep after a minute with the screen off. Wakes on A, B, a direct Grove encoder or buttons, a NeoRotary 4 with INT wired to G36 (`APERTAR_NEO_INT_PIN 36`), or the report timer. Wi-Fi drops during a nap, so the first press after one waits about 2 s. Pots cannot wake it: with pots, or a NeoRotary 4 without INT, it stays awake.
-- **Stay awake** (`APERTAR_STAY_AWAKE` or the camera's `stay_awake`): no naps.
+- **Stay awake** (`APERTAR_STAY_AWAKE` or the camera's `stay_awake`): Wi-Fi power saving off all the time (for USB power).
 - Deep sleep after 5 minutes without any camera (and not on USB). **A** wakes it.
-- CPU at 80 MHz. Automatic light sleep (Wi-Fi kept) needs the PlatformIO build (`pio/`), which is **not working yet** (white screen).
-- **Pi hotspot finding (2026-12-14, probable):** with max modem sleep and a stick silent between reports, the Pi 5's Wi-Fi firmware (BCM43455 7.45.265, hotspot mode) crashed three times in 12 minutes (`brcmf_fw_crashed`). Min modem sleep is used since.
+- CPU at 80 MHz.
+- **Pi hotspot finding (2026-12-14, probable):** with max modem sleep and a stick silent between reports, the Pi 5's Wi-Fi firmware (BCM43455 7.45.265, hotspot mode) crashed three times in 12 minutes (`brcmf_fw_crashed`). Min modem sleep is used since. The hotspot beacons every 102 ms with DTIM 2.
 
 Battery times on the 95 mAh cell are not measured yet.
 
 ## Build and flash
 
-Needs the Arduino IDE (its bundled `arduino-cli` is used) with the **M5Stack** board package.
+The PlatformIO build is the one to use: it has ESP-IDF power management, so the stick light-sleeps and stays on the Wi-Fi. Needs [PlatformIO](https://platformio.org).
 
 ```bash
 cp m5stickc_remote/config.example.h m5stickc_remote/config.h   # then fill in the camera's Wi-Fi
-scripts/build.sh                                                # compile
-scripts/build.sh /dev/cu.usbserial-XXXX                         # compile and upload
+pio run -d pio                                                  # compile (first run downloads ESP-IDF, ~3 min)
+pio run -d pio -t upload --upload-port /dev/cu.usbserial-XXXX   # compile and upload
 ```
 
-Power-managed build (automatic light sleep), with [PlatformIO](https://platformio.org) installed:
-
-```bash
-pio run -d pio                                              # compile (first run downloads ESP-IDF, ~3 min)
-pio run -d pio -t upload --upload-port /dev/cu.usbserial-XXXX
-```
-
-It compiles the same sketch (`pio/src/main.cpp` includes `m5stickc_remote/m5stickc_remote.ino`).
+It compiles the same sketch (`pio/src/main.cpp` includes `m5stickc_remote/m5stickc_remote.ino`). The Arduino IDE build (`scripts/build.sh [port]`, M5Stack board package) also works, without light sleep: the prebuilt core has no power management, so the stick stays awake.
 
 `config.h` is ignored by git; it holds the Wi-Fi password.
 
 ## Roadmap
 
 - Apertar Core: `remote_hello` / `remote_input`, `[m5_remote]` in the hardware file, the WebUI pane, battery on the HDMI output (tutorial in the Apertar KB).
-- Automatic light sleep with Wi-Fi kept (fix the PlatformIO build).
+- Keep one connection open to Core between presses, so a lost packet costs a retry in tens of ms instead of 1 s.
 - Other boards (M5StickC Plus2, Atom + battery base, NanoC6).
 
 Hardware code (AXP192, ST7735, buttons) comes from [M5StickC-Sony-Remote-Rec-Tally-Light](https://github.com/Tiramisioux/M5StickC-Sony-Remote-Rec-Tally-Light).

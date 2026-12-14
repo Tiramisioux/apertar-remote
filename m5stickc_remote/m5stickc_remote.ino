@@ -77,13 +77,10 @@
 #endif
 
 #ifndef APERTAR_STAY_AWAKE
-#define APERTAR_STAY_AWAKE 0  // 1 = no naps (pots need this); the camera's setting wins once it answers
-#endif
-#ifndef APERTAR_NAP
-#define APERTAR_NAP 0  // 1 = light-sleep naps when idle; REC then waits about 2 s for Wi-Fi after a nap
+#define APERTAR_STAY_AWAKE 0  // 1 = Wi-Fi at full speed all the time (more battery); the camera's setting wins
 #endif
 #ifndef APERTAR_NEO_INT_PIN
-#define APERTAR_NEO_INT_PIN -1  // 36 when the NeoRotary 4's INT is wired to G36: then a knob wakes the stick
+#define APERTAR_NEO_INT_PIN -1  // 36 when the NeoRotary 4's INT is wired to G36 (optional: the knobs are polled)
 #endif
 
 #define REMOTE_FIRMWARE "2"
@@ -96,7 +93,6 @@ constexpr uint32_t FAST_POLL_ACTIVE_MS = 300;     // record state while the scre
 constexpr uint32_t FAST_POLL_IDLE_MS = 1000;      // record state with the screen off, only for the tally LED
 constexpr uint32_t STATE_POLL_MS = 3000;          // full state (standby, peaking) while the screen is on
 constexpr uint32_t REPORT_EVERY_MS = 60UL * 1000UL;  // battery report to the camera; quiet in between
-constexpr uint32_t NAP_AFTER_MS = 60000;   // screen off this long with nothing to do: light sleep between wakes
 constexpr uint32_t HTTP_TIMEOUT_MS = 1500;
 constexpr uint32_t CONTACT_LOST_MS = 4000;        // no answer this long: the LED goes out
 constexpr uint32_t SCREEN_ON_MS = 15000;          // screen stays on this long after a press or a change
@@ -230,8 +226,7 @@ struct RemoteState {
   bool tally = APERTAR_TALLY != 0;
   char name[24] = APERTAR_REMOTE_NAME;
   Grove grove = Grove::None;  // set in setup() from APERTAR_GROVE, then by the camera
-  bool stayAwake = APERTAR_STAY_AWAKE != 0;  // no naps
-  bool napAllowed = APERTAR_NAP != 0;         // naps trade instant REC for battery; off by default
+  bool stayAwake = APERTAR_STAY_AWAKE != 0;  // Wi-Fi power saving off all the time
   bool netIdle = false;
   uint32_t lastReportMs = 0;  // last answered remote_hello       // the network task waits for the next report or press (nothing in flight)
   uint32_t lastContactMs = 0;
@@ -257,7 +252,6 @@ struct BatteryFacts {
 };
 BatteryFacts battery;
 char lightSleepStatus[32] = "off";
-uint32_t napCount = 0;
 bool screenIsOn = true;
 
 RemoteState snapshot() {
@@ -838,14 +832,12 @@ bool sendHelloOk() {
   const int used = jsonBool(reply, "used");
   const int tally = jsonBool(reply, "tally");
   const int stayAwake = jsonBool(reply, "stay_awake");
-  const int napOk = jsonBool(reply, "nap");
   portENTER_CRITICAL(&sharedMux);
   bool changed = shared.mode != Mode::Managed;
   shared.mode = Mode::Managed;
   if (used >= 0 && shared.used != (used == 1)) { shared.used = used == 1; changed = true; }
   if (tally >= 0) shared.tally = tally == 1;
   if (stayAwake >= 0) shared.stayAwake = stayAwake == 1;
-  if (napOk >= 0) shared.napAllowed = napOk == 1;
   if (hasName && name != shared.name) {
     strncpy(shared.name, name.c_str(), sizeof(shared.name) - 1);
     shared.name[sizeof(shared.name) - 1] = 0;
@@ -929,7 +921,10 @@ void runManaged(const InputEvent &e) {
   const bool quiet = e.kind != InputKind::Gesture;  // turns and pots: no "..." on the screen
   if (!quiet) setBusy(true);
   String error, reply;
+  const uint32_t sentMs = millis();
   const bool ok = postCommand(json, error, &reply);
+  Serial.printf("%s %s: %s in %lu ms\n", e.input, e.kind == InputKind::Gesture ? GESTURE_NAMES[static_cast<int>(e.gesture)] : "turn",
+                ok ? "answered" : error.c_str(), static_cast<unsigned long>(millis() - sentMs));
   String text, local;
   if (ok && jsonString(reply, "local", local) && local == "battery") {
     portENTER_CRITICAL(&sharedMux);
@@ -984,14 +979,38 @@ void serveStatus() {
            "\"mode\":\"%s\",\"used\":%s,\"tally\":%s,\"grove\":\"%s\",\"inputs\":\"%s\",\"battery_mv\":%u,"
            "\"battery_percent\":%d,\"discharge_ma\":%.1f,\"discharge_ma_avg60\":%.1f,\"minutes_left\":%d,\"usb\":%s,"
            "\"charging\":%s,\"uptime_s\":%lu,\"light_sleep\":\"%s\",\"screen\":%s,\"rssi\":%d,\"camera\":%s,"
-           "\"recording\":%s,\"stay_awake\":%s,\"naps\":%lu}",
+           "\"recording\":%s,\"stay_awake\":%s}",
            REMOTE_FIRMWARE, stickId, st.name, kModes[static_cast<int>(st.mode)], st.used ? "true" : "false",
            st.tally ? "true" : "false", groveReport(st.grove), inputsFor(st.grove), b.mv, pct, b.ma,
            b.maAvg, minutesLeftOf(b), b.usb ? "true" : "false", b.charging ? "true" : "false",
            static_cast<unsigned long>(millis() / 1000), lightSleepStatus, screenIsOn ? "true" : "false", WiFi.RSSI(),
-           st.camera ? "true" : "false", st.recording ? "true" : "false", st.stayAwake ? "true" : "false",
-           static_cast<unsigned long>(napCount));
+           st.camera ? "true" : "false", st.recording ? "true" : "false", st.stayAwake ? "true" : "false");
   statusServer.send(200, "application/json", json);
+}
+
+void enableAutoLightSleep();
+
+// Fast radio: Wi-Fi power saving off while someone uses the stick (a press, or the screen lit), and 3 s after.
+// With power saving on, the camera's hotspot holds every packet for the stick until the next beacon it listens
+// to (DTIM 2: up to about 0.2 s per round trip, and an HTTP request takes several). Off, a press reaches Core in
+// a few tens of ms; between uses the chip light-sleeps and stays on the network.
+constexpr uint32_t FAST_RADIO_MS = 3000;
+bool fastRadio = false;
+uint32_t fastRadioUntilMs = 0;
+
+void radioFast() {
+  if (!fastRadio) {
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    fastRadio = true;
+  }
+  fastRadioUntilMs = millis() + FAST_RADIO_MS;
+}
+
+void radioQuietWhenDone() {
+  if (fastRadio && static_cast<int32_t>(millis() - fastRadioUntilMs) >= 0) {
+    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    fastRadio = false;
+  }
 }
 
 void networkTask(void *) {
@@ -1025,6 +1044,12 @@ void networkTask(void *) {
       wasConnected = true;
       Serial.printf("Wi-Fi %s, ip %s, gateway %s\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(),
                     WiFi.gatewayIP().toString().c_str());
+      // Light sleep from here on: the chip sleeps between Wi-Fi beacons and stays on the network.
+      static bool sleepOn = false;
+      if (!sleepOn) {
+        sleepOn = true;
+        enableAutoLightSleep();
+      }
       MDNS.end();
       MDNS.begin(APERTAR_REMOTE_NAME);
       portENTER_CRITICAL(&sharedMux);
@@ -1057,6 +1082,8 @@ void networkTask(void *) {
     portENTER_CRITICAL(&sharedMux);
     const bool screenLit = screenIsOn;
     portEXIT_CRITICAL(&sharedMux);
+    if (screenLit || now.stayAwake) radioFast();
+    radioQuietWhenDone();
     // Live only while someone looks or the tally needs it; otherwise quiet until the next report or press.
     const bool live = screenLit || now.busy || (now.tally && now.used);
     const uint32_t t = millis();
@@ -1067,6 +1094,7 @@ void networkTask(void *) {
     } else {
       wait = lastReport + REPORT_EVERY_MS > t ? lastReport + REPORT_EVERY_MS - t : 0;
     }
+    if (fastRadio) wait = min(wait, fastRadioUntilMs > t ? fastRadioUntilMs - t : 0);
     InputEvent input;
     if (!live) {
       portENTER_CRITICAL(&sharedMux);
@@ -1078,6 +1106,7 @@ void networkTask(void *) {
     shared.netIdle = false;
     portEXIT_CRITICAL(&sharedMux);
     if (got) {
+      radioFast();
       handleInput(input);
       lastFast = lastState = millis();
       if (now.mode == Mode::Managed) lastReport = millis();  // runManaged ended with a hello
@@ -1360,7 +1389,7 @@ class NeoRotary {
     readButtons(bits);
     for (int i = 0; i < 4; ++i) buttons_[i].beginWith(!(bits & (1UL << kPins[i])));
     if (APERTAR_NEO_INT_PIN >= 0) {
-      // INT goes low on a push or a turn, so the stick can nap and wake on the knob (wire INT to the pin).
+      // INT goes low on a push or a turn (optional: the knobs are polled every 40 ms anyway).
       write(0x01, 0x08, mask, 4);  // GPIO INTENSET: the four pushes
       const uint8_t on = 0x01;
       for (uint8_t i = 0; i < 4; ++i) write(0x11, static_cast<uint8_t>(0x10 | i), &on, 1);  // ENCODER INTENSET
@@ -1382,7 +1411,7 @@ class NeoRotary {
       ok = delta(i, d);
       if (ok && d != 0) {
         InputEvent e{};
-        snprintf(e.input, sizeof(e.input), "enc%d", i);
+        snprintf(e.input, sizeof(e.input), "enc%c", static_cast<char>('0' + i));
         e.kind = InputKind::Turn;
         e.amount = static_cast<int16_t>(constrain(d, -100, 100));
         xQueueSend(actionQueue, &e, 0);
@@ -1404,7 +1433,7 @@ class NeoRotary {
       const int n = buttons_[i].update(!(bits & (1UL << kPins[i])), fired);
       for (int k = 0; k < n; ++k) {
         char name[6];
-        snprintf(name, sizeof(name), "enc%d", i);
+        snprintf(name, sizeof(name), "enc%c", static_cast<char>('0' + i));
         onGesture(name, fired[k]);
       }
     }
@@ -1569,64 +1598,6 @@ void pollGrove() {
   }
 }
 
-// Light-sleep naps, opt-in (APERTAR_NAP or the camera's "nap"): REC must fire at once, and a nap drops Wi-Fi.
-// Manual light sleep (the prebuilt core allows it, unlike the automatic kind). Only with the screen off for
-// NAP_AFTER_MS, nothing in flight, no tally to keep and stay awake off. Wakes on button A or B, a direct
-// Grove encoder or buttons (any level change), a NeoRotary 4 with INT wired, or the timer at the next report.
-// Pots cannot wake it: with pots, or a NeoRotary 4 without INT, it stays awake. Wi-Fi does not stay joined
-// while the chip sleeps, so the first request after a nap may wait for it to rejoin (about 2 s).
-
-bool mayNap(const RemoteState &s) {
-  if (!s.napAllowed || screenOn || s.stayAwake || !s.netIdle || s.busy) return false;
-  if (millis() - lastActivityMs < SCREEN_ON_MS + NAP_AFTER_MS) return false;
-  if (s.tally && s.used && s.recording) return false;
-  if (uxQueueMessagesWaiting(actionQueue) > 0 || buttonA.pressed() || buttonB.pressed()) return false;
-  if (groveApplied == Grove::Pot || groveApplied == Grove::Pots) return false;
-  if (neoAttached && APERTAR_NEO_INT_PIN < 0) return false;
-  return true;
-}
-
-void nap(const RemoteState &s) {
-  const uint32_t sinceReport = millis() - s.lastReportMs;
-  const uint32_t untilReport = sinceReport >= REPORT_EVERY_MS ? 0 : REPORT_EVERY_MS - sinceReport;
-  if (untilReport < 1000) return;  // the report is due: let the network task send it first
-  digitalWrite(REC_LED_PIN, REC_LED_OFF);
-  gpio_wakeup_enable(static_cast<gpio_num_t>(BUTTON_A_PIN), GPIO_INTR_LOW_LEVEL);
-  gpio_wakeup_enable(static_cast<gpio_num_t>(BUTTON_B_PIN), GPIO_INTR_LOW_LEVEL);
-  int levelPins[3] = {-1, -1, -1};
-  if (groveApplied == Grove::Encoder || groveApplied == Grove::Buttons) {
-    levelPins[0] = GROVE_PIN_1;
-    levelPins[1] = GROVE_PIN_2;
-  }
-  if (neoAttached && APERTAR_NEO_INT_PIN >= 0) levelPins[2] = APERTAR_NEO_INT_PIN;
-  for (const int pin : levelPins) {
-    if (pin < 0) continue;
-    // Wake on a change: the level it is not at now (NeoRotary INT: low).
-    const bool high = digitalRead(pin) == HIGH;
-    gpio_wakeup_enable(static_cast<gpio_num_t>(pin), high ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
-  }
-  esp_sleep_enable_gpio_wakeup();
-  esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(untilReport) * 1000ULL);
-  Serial.flush();
-  esp_light_sleep_start();
-  const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
-  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
-  gpio_wakeup_disable(static_cast<gpio_num_t>(BUTTON_A_PIN));
-  gpio_wakeup_disable(static_cast<gpio_num_t>(BUTTON_B_PIN));
-  for (const int pin : levelPins)
-    if (pin >= 0) gpio_wakeup_disable(static_cast<gpio_num_t>(pin));
-  if (groveApplied == Grove::Encoder) {  // gpio_wakeup_enable replaced the pins' interrupt type
-    attachInterrupt(digitalPinToInterrupt(GROVE_PIN_1), encoderIsr, CHANGE);
-    attachInterrupt(digitalPinToInterrupt(GROVE_PIN_2), encoderIsr, CHANGE);
-  }
-  ++napCount;
-  if (cause == ESP_SLEEP_WAKEUP_TIMER) {
-    // The report is due: the network task sends it on its own; the screen stays dark.
-    const InputEvent refresh{"", InputKind::Refresh, Gesture::Press, 0};
-    xQueueSend(actionQueue, &refresh, 0);
-  }
-}
-
 }  // namespace
 
 void setup() {
@@ -1651,7 +1622,6 @@ void setup() {
 
   actionQueue = xQueueCreate(8, sizeof(InputEvent));
   if (configured()) {
-    enableAutoLightSleep();
     xTaskCreatePinnedToCore(networkTask, "net", 8192, nullptr, 1, nullptr, 0);
   }
   // A wake from deep sleep by button A is a wake, not a record press (A is still down: begin() skips it).
@@ -1792,8 +1762,7 @@ void loop() {
 
   if (configured() && !s.camera && !pmu.usbPower() && millis() - lastCameraSeenMs > DEEP_SLEEP_AFTER_MS) goDeepSleep();
 
-  if (mayNap(snapshot()))
-    nap(snapshot());
-  else
-    delay(screenOn ? 10 : 40);
+  // Between turns the chip light-sleeps (automatic, PlatformIO build) and stays on the Wi-Fi; buttons, knobs and
+  // pots are read every 40 ms with the screen off.
+  delay(screenOn || s.stayAwake ? 10 : 40);
 }
