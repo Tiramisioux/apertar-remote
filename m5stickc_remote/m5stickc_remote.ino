@@ -237,6 +237,7 @@ struct RemoteState {
   uint32_t lastContactMs = 0;
   uint32_t changeSeq = 0;    // bumps when recording/peaking/standby/name/use change
   uint32_t batterySeq = 0;   // bumps when the camera asks for the battery screen
+  uint32_t identifySeq = 0;  // bumps when the WebUI asks the stick to show itself (Identify)
   char message[24] = {0};
   uint32_t messageAtMs = 0;
 };
@@ -851,6 +852,12 @@ bool sendHelloOk() {
     changed = true;
   }
   if (hasGrove) shared.grove = groveFromName(groveName, shared.grove);
+  // Queued in the WebUI for this stick's next hello: the battery screen, or Identify.
+  String local;
+  if (jsonString(reply, "local", local)) {
+    if (local == "battery") ++shared.batterySeq;
+    else if (local == "identify") ++shared.identifySeq;
+  }
   shared.lastReportMs = millis();
   if (changed) ++shared.changeSeq;
   portEXIT_CRITICAL(&sharedMux);
@@ -1667,6 +1674,9 @@ void sampleBattery() {
 
 bool lowWarned = false;
 uint32_t lastBatterySeq = 0;
+uint32_t lastIdentifySeq = 0;
+uint32_t identifyUntilMs = 0;   // Identify: the LED blinks and the screen shows the name until then
+constexpr uint32_t IDENTIFY_MS = 4000;
 
 void showBattery() {
   batteryScreenUntilMs = millis() + BATTERY_SCREEN_MS;
@@ -1741,7 +1751,18 @@ void loop() {
   }
 
   const RemoteState s = snapshot();
-  digitalWrite(REC_LED_PIN, s.tally && s.used && s.camera && s.recording && !s.standby ? REC_LED_ON : REC_LED_OFF);
+  if (s.identifySeq != lastIdentifySeq) {
+    lastIdentifySeq = s.identifySeq;
+    identifyUntilMs = millis() + IDENTIFY_MS;
+    wakeScreen();
+    setMessage(s.name[0] ? upper(String(s.name)).c_str() : "IDENTIFY");
+  }
+  if (identifyUntilMs && millis() < identifyUntilMs)
+    digitalWrite(REC_LED_PIN, (millis() / 150) % 2 ? REC_LED_ON : REC_LED_OFF);
+  else {
+    identifyUntilMs = 0;
+    digitalWrite(REC_LED_PIN, s.tally && s.used && s.camera && s.recording && !s.standby ? REC_LED_ON : REC_LED_OFF);
+  }
 
   // A change seen by the network task redraws a lit screen; it leaves a dark screen dark.
   if (s.changeSeq != lastSeq) {
