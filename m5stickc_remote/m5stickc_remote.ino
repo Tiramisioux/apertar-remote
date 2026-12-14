@@ -309,7 +309,9 @@ class StickDisplay {
     if (w <= 0 || h <= 0) return;
     window(x, y, x + w - 1, y + h - 1);
     begin(true);
-    const uint8_t hi = color >> 8, lo = color & 0xFF;
+    // Byte-swapped as in the verified Sony tally driver: without it the panel shows wrong colours (blue as red).
+    const uint16_t panel = static_cast<uint16_t>((color << 8) | (color >> 8));
+    const uint8_t hi = panel >> 8, lo = panel & 0xFF;
     for (uint32_t i = 0; i < static_cast<uint32_t>(w) * h; ++i) {
       spi_->transfer(hi);
       spi_->transfer(lo);
