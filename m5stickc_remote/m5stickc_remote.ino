@@ -77,6 +77,8 @@ constexpr uint32_t BUTTON_LONG_PRESS_MS = 700;
 constexpr uint8_t SCREEN_BRIGHTNESS_PERCENT = 40;
 constexpr uint16_t BATTERY_EMPTY_MV = 3300;
 constexpr uint16_t BATTERY_FULL_MV = 4150;
+constexpr uint16_t BATTERY_CAPACITY_MAH = 95;     // original M5StickC (80 on early-2019 units)
+constexpr int LOW_BATTERY_MINUTES = 15;           // warn at about this much operating time left
 
 constexpr int BUTTON_A_PIN = 37;
 constexpr int BUTTON_B_PIN = 39;
@@ -649,7 +651,7 @@ void serveStatus() {
   const RemoteState st = shared;
   portEXIT_CRITICAL(&sharedMux);
   const int pct = batteryPercentOf(b.mv);
-  const int minutes = (!b.usb && b.maAvg > 1.0f && pct >= 0) ? static_cast<int>(95.0f * pct / 100.0f / b.maAvg * 60.0f) : -1;
+  const int minutes = (!b.usb && b.maAvg > 1.0f && pct >= 0) ? static_cast<int>(BATTERY_CAPACITY_MAH * pct / 100.0f / b.maAvg * 60.0f) : -1;
   char json[480];
   snprintf(json, sizeof(json),
            "{\"device\":\"apertar-remote\",\"board\":\"m5stickc\",\"battery_mv\":%u,\"battery_percent\":%d,"
@@ -831,6 +833,18 @@ void drawSearch(const char *title, const String &line1, const String &line2) {
   for (uint8_t i = 0; i < 3; ++i) screen.rect(62 + i * 14, 64, 8, 8, i < phase ? COLOR_BLUE : COLOR_BLACK);
 }
 
+// Operating time left in minutes, from the battery percent and the 60 s average current.
+// -1 on USB or before there is a current reading. Without a reading, under 15 % counts as 15 min.
+int minutesLeft() {
+  portENTER_CRITICAL(&sharedMux);
+  const BatteryFacts b = battery;
+  portEXIT_CRITICAL(&sharedMux);
+  const int pct = batteryPercent(b.mv);
+  if (b.usb || pct < 0) return -1;
+  if (b.maAvg > 1.0f) return static_cast<int>(BATTERY_CAPACITY_MAH * pct / 100.0f / b.maAvg * 60.0f);
+  return pct < 15 ? LOW_BATTERY_MINUTES : -1;
+}
+
 void drawMain(const RemoteState &s) {
   if (configured() && !s.wifi) {
     String ssid = APERTAR_WIFI_SSID;
@@ -855,16 +869,18 @@ void drawMain(const RemoteState &s) {
   const char *peak = !s.camera || !s.peakingKnown ? "" : (s.peaking ? "PEAKING ON" : "PEAKING OFF");
   const bool showMessage = s.messageAtMs != 0 && millis() - s.messageAtMs < MESSAGE_MS;
   const String bottom = s.busy ? String("...") : (showMessage ? String(s.message) : String(peak));
-  const int pct = batteryPercent(pmu.batteryMillivolts());
-  const bool low = pct >= 0 && pct < 15;
+  const int left = minutesLeft();
+  const bool low = left >= 0 && left <= LOW_BATTERY_MINUTES;
+  char lowText[16] = "";
+  if (low) snprintf(lowText, sizeof(lowText), "BATT %dMIN", left);
 
-  const String key = String(big) + "|" + bottom + "|" + (low ? "L" : "") + (s.peaking ? "P" : "");
+  const String key = String(big) + "|" + bottom + "|" + lowText + (s.peaking ? "P" : "");
   if (key == lastDrawn) return;
   lastDrawn = key;
 
   screen.fill(bg);
   screen.text(4, 4, "APERTAR", bg == COLOR_RED ? COLOR_WHITE : COLOR_GREY, 1);
-  if (low) screen.text(160 - 4 * 7 - 4, 4, "BATT LOW", COLOR_RED, 1);
+  if (low) screen.text(160 - static_cast<int16_t>(strlen(lowText)) * 4 - 4, 4, lowText, bg == COLOR_RED ? COLOR_WHITE : COLOR_RED, 1);
   const uint8_t scale = strlen(big) <= 5 ? 5 : 3;
   screen.centred(scale == 5 ? 22 : 28, big, bigColor, scale);
   const uint16_t bottomColor = showMessage || s.busy ? COLOR_WHITE : (s.peaking ? COLOR_GREEN : COLOR_GREY);
@@ -941,8 +957,20 @@ void sampleBattery() {
   portEXIT_CRITICAL(&sharedMux);
 }
 
+bool lowWarned = false;
+
 void loop() {
   sampleBattery();
+  {
+    const int left = minutesLeft();
+    if (left >= 0 && left <= LOW_BATTERY_MINUTES && !lowWarned) {
+      lowWarned = true;
+      wakeScreen();
+      setMessage("BATTERY LOW");
+    } else if (left < 0 || left > LOW_BATTERY_MINUTES + 5) {
+      lowWarned = false;  // charged, or back on USB
+    }
+  }
   buttonA.tick();
   buttonB.tick();
 
