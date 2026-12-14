@@ -27,6 +27,7 @@
 #include <WebServer.h>
 #include <Wire.h>
 #include <ctype.h>
+#include <driver/gpio.h>
 #include <esp_pm.h>
 #include <esp_sleep.h>
 #include <esp_wifi.h>
@@ -857,6 +858,10 @@ void goDeepSleep() {
 
 void enableAutoLightSleep() {
   if (!AUTO_LIGHT_SLEEP) return;
+  // Keep the display, LED and power-chip pins as they are while the chip light-sleeps. Without this
+  // ESP-IDF switches them to their sleep setting, the screen's reset line floats and the panel goes white.
+  for (const int pin : {TFT_MOSI_PIN, TFT_SCLK_PIN, TFT_CS_PIN, TFT_DC_PIN, TFT_RST_PIN, REC_LED_PIN, PMU_SDA_PIN, PMU_SCL_PIN})
+    gpio_sleep_sel_dis(static_cast<gpio_num_t>(pin));
   esp_pm_config_esp32_t pm = {};
   pm.max_freq_mhz = 80;
   pm.min_freq_mhz = 80;  // no frequency scaling: at 40 MHz the UART clock shifts and the serial log garbles

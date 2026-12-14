@@ -31,6 +31,7 @@ The firmware turns presses into **events** (A click, B click, B hold) and looks 
 ## Power
 
 - CPU at 80 MHz and Wi-Fi max modem sleep.
+- **The PlatformIO build is not working yet** (2026-12-14: white screen, no record press with light sleep on). Use the Arduino IDE build.
 - Automatic light sleep needs the **PlatformIO build** (`pio/`): Arduino runs as an ESP-IDF component there, with `CONFIG_PM_ENABLE` and tickless idle on. The prebuilt Arduino cores (M5Stack 2.1.4, Espressif 3.3.10) leave power management out, so the Arduino IDE build runs without light sleep. `/status` says which: `"light_sleep":"on"`.
 - No frequency scaling (min = max = 80 MHz): at 40 MHz the UART clock shifts and serial output garbles.
 - Screen off after 15 s; record state polled once a second while idle.
