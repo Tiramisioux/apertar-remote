@@ -12,7 +12,7 @@
 // It talks to Apertar Core's WebUI port over Wi-Fi (HTTP, port 8000): GET /api/buffer and
 // GET /api/state to read the camera, POST /api/command to send commands.
 //
-// Power: CPU at 80 MHz, Wi-Fi modem sleep, automatic light sleep where the core allows it, screen
+// Power: CPU at 80 MHz, Wi-Fi max modem sleep (automatic light sleep is tried; the prebuilt cores refuse it), screen
 // off after SCREEN_ON_MS, slower polling while idle, and deep sleep (wake with button A) after
 // DEEP_SLEEP_AFTER_MS without contact to the camera.
 //
@@ -24,6 +24,7 @@
 #include <SPI.h>
 #include <WiFi.h>
 #include <WiFiMulti.h>
+#include <WebServer.h>
 #include <Wire.h>
 #include <ctype.h>
 #include <esp_pm.h>
@@ -130,6 +131,18 @@ struct RemoteState {
 RemoteState shared;
 portMUX_TYPE sharedMux = portMUX_INITIALIZER_UNLOCKED;
 QueueHandle_t actionQueue = nullptr;
+
+// Battery facts, sampled on the UI task (the only one that talks to the AXP192), served by the network task.
+struct BatteryFacts {
+  uint16_t mv = 0;
+  float ma = 0;          // discharge current now
+  float maAvg = 0;       // 60 s average
+  bool usb = false;
+  bool charging = false;
+};
+BatteryFacts battery;
+char lightSleepStatus[32] = "off";
+bool screenIsOn = true;
 
 RemoteState snapshot() {
   portENTER_CRITICAL(&sharedMux);
@@ -619,10 +632,39 @@ void runAction(Action action) {
   setBusy(false);
 }
 
+WebServer statusServer(80);
+
+int batteryPercentOf(uint16_t mv) {
+  if (mv == 0) return -1;
+  const int p = (static_cast<int>(mv) - BATTERY_EMPTY_MV) * 100 / (BATTERY_FULL_MV - BATTERY_EMPTY_MV);
+  return p < 0 ? 0 : (p > 100 ? 100 : p);
+}
+
+// GET /status: the remote's own state as JSON, for a person or for Apertar.
+void serveStatus() {
+  portENTER_CRITICAL(&sharedMux);
+  const BatteryFacts b = battery;
+  const RemoteState st = shared;
+  portEXIT_CRITICAL(&sharedMux);
+  const int pct = batteryPercentOf(b.mv);
+  const int minutes = (!b.usb && b.maAvg > 1.0f && pct >= 0) ? static_cast<int>(95.0f * pct / 100.0f / b.maAvg * 60.0f) : -1;
+  char json[480];
+  snprintf(json, sizeof(json),
+           "{\"device\":\"apertar-remote\",\"board\":\"m5stickc\",\"battery_mv\":%u,\"battery_percent\":%d,"
+           "\"discharge_ma\":%.1f,\"discharge_ma_avg60\":%.1f,\"minutes_left\":%d,\"usb\":%s,\"charging\":%s,"
+           "\"uptime_s\":%lu,\"light_sleep\":\"%s\",\"screen\":%s,\"rssi\":%d,\"camera\":%s,\"recording\":%s}",
+           b.mv, pct, b.ma, b.maAvg, minutes, b.usb ? "true" : "false", b.charging ? "true" : "false",
+           static_cast<unsigned long>(millis() / 1000), lightSleepStatus, screenIsOn ? "true" : "false", WiFi.RSSI(),
+           st.camera ? "true" : "false", st.recording ? "true" : "false");
+  statusServer.send(200, "application/json", json);
+}
+
 void networkTask(void *) {
   WiFi.mode(WIFI_STA);
   WiFi.setHostname("apertar-remote");
-  WiFi.setSleep(true);  // modem sleep between packets
+  // Max modem sleep: the radio wakes every few beacons. Automatic light sleep needs CONFIG_PM_ENABLE,
+  // which the prebuilt Arduino cores (M5Stack 2.1.4, Espressif 3.3.10) leave out.
+  WiFi.setSleep(WIFI_PS_MAX_MODEM);
   wifiMulti.addAP(APERTAR_WIFI_SSID, APERTAR_WIFI_PASSWORD);
   if (strlen(APERTAR_WIFI2_SSID) > 0) wifiMulti.addAP(APERTAR_WIFI2_SSID, APERTAR_WIFI2_PASSWORD);
 
@@ -652,7 +694,10 @@ void networkTask(void *) {
       portEXIT_CRITICAL(&sharedMux);
       cameraIpKnown = false;
       lastFind = 0;
+      statusServer.on("/status", serveStatus);
+      statusServer.begin();
     }
+    statusServer.handleClient();
     if (!cameraIpKnown) {
       if (lastFind == 0 || millis() - lastFind > 3000) {
         lastFind = millis();
@@ -709,6 +754,7 @@ uint32_t screenOnSinceMs = 0;
 uint32_t lastActivityMs = 0;     // last press or camera change
 uint32_t lastCameraSeenMs = 0;   // for deep sleep
 uint32_t batteryScreenUntilMs = 0;
+uint32_t lastBatterySampleMs = 0;
 uint32_t lastSeq = 0;
 String lastDrawn;
 
@@ -816,7 +862,8 @@ void enableAutoLightSleep() {
   pm.min_freq_mhz = 40;
   pm.light_sleep_enable = true;
   const esp_err_t err = esp_pm_configure(&pm);
-  Serial.printf("automatic light sleep: %s\n", err == ESP_OK ? "on" : esp_err_to_name(err));
+  snprintf(lightSleepStatus, sizeof(lightSleepStatus), "%s", err == ESP_OK ? "on" : esp_err_to_name(err));
+  Serial.printf("automatic light sleep: %s\n", lightSleepStatus);
 }
 
 }  // namespace
@@ -841,7 +888,23 @@ void setup() {
   // A wake from deep sleep by button A is a wake, not a record press (A is still down: begin() skips it).
 }
 
+void sampleBattery() {
+  if (millis() - lastBatterySampleMs < 1000) return;
+  lastBatterySampleMs = millis();
+  BatteryFacts b;
+  b.mv = pmu.batteryMillivolts();
+  b.ma = pmu.dischargeMilliamps();
+  b.usb = pmu.usbPower();
+  b.charging = pmu.charging();
+  portENTER_CRITICAL(&sharedMux);
+  b.maAvg = battery.maAvg == 0 ? b.ma : battery.maAvg + (b.ma - battery.maAvg) / 60.0f;
+  battery = b;
+  screenIsOn = screenOn;
+  portEXIT_CRITICAL(&sharedMux);
+}
+
 void loop() {
+  sampleBattery();
   buttonA.tick();
   buttonB.tick();
 

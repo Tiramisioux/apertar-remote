@@ -30,12 +30,12 @@ The firmware turns presses into **events** (A click, B click, B hold) and looks 
 
 ## Power
 
-- CPU at 80 MHz, Wi-Fi modem sleep, automatic light sleep where the board core allows it (printed on the serial port at boot).
+- CPU at 80 MHz and Wi-Fi max modem sleep. Automatic light sleep is not available: the prebuilt Arduino cores (M5Stack 2.1.4, Espressif 3.3.10) are built without `CONFIG_PM_ENABLE`.
 - Screen off after 15 s; record state polled once a second while idle.
 - Deep sleep after 5 minutes without the camera (and not on USB). **A** wakes it.
 - The power button (left side) switches it off completely.
 
-Battery times on the 95 mAh cell are not measured yet. Hold **B** to see the current draw and an estimate.
+Battery times on the 95 mAh cell are not measured yet. Hold **B** to see the current draw and an estimate, or read `http://<stick-ip>/status` (JSON: voltage, percent, current, 60 s average, minutes left, uptime, signal, camera and record state).
 
 ## Build and flash
 
