@@ -33,7 +33,7 @@ Over the camera's Wi-Fi, to Apertar Core's WebUI port (8000), `POST /api/command
 
 | Command | When | Carries |
 | --- | --- | --- |
-| `remote_hello` | at connect, every minute (the battery report), every 3 s while the screen is on, after each input | `id` (Wi-Fi MAC), `name` (suggested), `firmware`, `inputs`, `grove`, `battery_percent`, `minutes_left`, `usb`, `charging`, `rssi`, `stay_awake`. Reply: `name`, `used`, `tally`, `grove`, `stay_awake`, `nap`, `recording`, `standby`, `focus_peaking_enabled` |
+| `remote_hello` | at connect, every minute (the battery report), every 3 s while the screen is on, after each input | `id` (Wi-Fi MAC), `name` (suggested), `firmware`, `inputs`, `grove`, `battery_percent`, `minutes_left`, `usb`, `charging`, `rssi`, `stay_awake`. Reply: `name`, `used`, `tally`, `grove`, `stay_awake`, `recording`, `standby`, `focus_peaking_enabled` |
 | `remote_input` | each gesture, turn or pot move | `id`, `input`, and `gesture`, `gesture`+`steps` or `value`. Reply: `text` for the screen, `local` (`battery`) |
 
 The camera owns the setup: a stick is **in use** once the camera has a name for its id. **Sticks with the same name share one setup and act together** (one on the top handle, one on the side handle).
