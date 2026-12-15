@@ -99,7 +99,7 @@ constexpr uint32_t CONTACT_LOST_MS = 4000;        // no answer this long: the LE
 constexpr uint32_t SCREEN_ON_MS = 15000;          // screen stays on this long after a press or a change
 constexpr uint32_t MESSAGE_MS = 2500;
 constexpr uint32_t BATTERY_SCREEN_MS = 4000;
-constexpr uint32_t KNOB_SCREEN_MS = 1500;          // a knob's label and value stay this long after the last turn
+constexpr uint32_t KNOB_SCREEN_MS = 2500;          // a knob's label and value stay this long after the last turn
 constexpr uint32_t DEEP_SLEEP_AFTER_MS = 5UL * 60UL * 1000UL;  // no camera this long: deep sleep
 constexpr bool AUTO_LIGHT_SLEEP = true;
 constexpr uint32_t BUTTON_DEBOUNCE_MS = 25;
@@ -137,6 +137,14 @@ constexpr uint16_t COLOR_GREY = 0x8410;
 constexpr uint16_t COLOR_ORANGE = 0xFD20;
 constexpr uint16_t COLOR_BLUE = 0x3B7F;  // light blue, readable on black
 
+// The screen's colours for its background (set in the WebUI): on white, the text is black and the colours darker.
+struct Ink {
+  uint16_t bg, text, dim, green, blue, orange, yellow, red;
+};
+constexpr Ink INK_ON_BLACK = {COLOR_BLACK, COLOR_WHITE, COLOR_GREY, COLOR_GREEN, COLOR_BLUE, COLOR_ORANGE, COLOR_YELLOW, COLOR_RED};
+constexpr Ink INK_ON_WHITE = {COLOR_WHITE, COLOR_BLACK, 0x6B4D, 0x0480, 0x041F, 0xC2A0, 0xE5A0, COLOR_RED};
+Ink ink = INK_ON_BLACK;
+
 // ---------------------------------------------------------------- events and actions
 
 enum class Gesture : uint8_t { Press, Single, Double, Triple, Hold };
@@ -160,7 +168,8 @@ const char *const GESTURE_NAMES[] = {"press", "single", "double", "triple", "hol
 enum class Grove : uint8_t { None, Buttons, Pot, Pots, Encoder, Auto, NeoRotary4 };
 const char *const GROVE_NAMES[] = {"none", "buttons", "pot", "pots", "encoder", "auto", "neorotary4"};
 constexpr int GROVE_COUNT = 7;
-volatile bool neoAttached = false;  // a NeoRotary 4 answers on the Grove port
+volatile bool neoAttached = false;
+volatile bool screenReady = false;  // the panel is set up: light sleep may start  // a NeoRotary 4 answers on the Grove port
 constexpr int GROVE_PIN_1 = 32;   // yellow
 constexpr int GROVE_PIN_2 = 33;   // white
 constexpr int POT_DEADBAND = 32;  // of 4095, as Core's [grove_analog] deadband
@@ -242,7 +251,9 @@ struct RemoteState {
   uint8_t rotation = 0;      // the screen, set in the WebUI: 0..3 = turned 0/90/180/270 degrees clockwise
   char knobLabel[16] = {0};  // the camera's answer to a turn or press: what changed and its value now
   char knobValue[20] = {0};
+  uint8_t knobWidth = 0;     // characters the control's widest value takes (FOCUS 0.23-0.26M: 10), from the camera
   uint32_t knobSeq = 0;
+  bool white = false;        // the screen's background, set in the WebUI: black (false) or white
 };
 char stickId[13] = "";       // the Wi-Fi MAC as 12 hex digits
 
@@ -385,18 +396,17 @@ class PmuControl {
     backlight(true);
   }
 
-  // LDO2 drives the backlight: off, it is switched off (register 0x12 bit 2), not only set to its lowest 1.8 V.
+  // LDO2 drives the backlight. Off: its lowest 1.8 V, below the LED's forward voltage, so the light is out and the
+  // panel keeps its settings. (Switched off in register 0x12, the panel lost them: black showed as white on wake.)
   void backlight(bool on) {
     const uint8_t buf = readByte(0x28);
     if (!on) {
       writeByte(0x28, buf & 0x0F);
-      writeByte(0x12, readByte(0x12) & ~0x04);
       return;
     }
     int mv = map(SCREEN_BRIGHTNESS_PERCENT, 0, 100, 2500, 3200);
     const uint8_t step = mv < 1800 ? 0 : static_cast<uint8_t>((mv - 1800) / 100);
     writeByte(0x28, (buf & 0x0F) | (step << 4));
-    writeByte(0x12, readByte(0x12) | 0x04);
   }
 
   uint16_t batteryMillivolts() {
@@ -443,7 +453,7 @@ class StickDisplay {
     digitalWrite(TFT_RST_PIN, HIGH);
     delay(150);
     initPanel();
-    fill(COLOR_BLACK);
+    fill(ink.bg);
   }
 
   void sleep(bool on) {
@@ -477,9 +487,9 @@ class StickDisplay {
     }
     window(px, py, px + pw - 1, py + ph - 1);
     begin(true);
-    // Byte-swapped as in the verified Sony tally driver: without it the panel shows wrong colours (blue as red).
-    const uint16_t panel = static_cast<uint16_t>((color << 8) | (color >> 8));
-    const uint8_t hi = panel >> 8, lo = panel & 0xFF;
+    // RGB 565, high byte first (the panel's 16-bit order); BGR is set in MADCTL. With inversion on, the colours come out
+    // as drawn (2026-12-15: with it off and the bytes swapped, black showed as white and white as black).
+    const uint8_t hi = color >> 8, lo = color & 0xFF;
     for (uint32_t i = 0; i < static_cast<uint32_t>(pw) * ph; ++i) {
       spi_->transfer(hi);
       spi_->transfer(lo);
@@ -505,7 +515,11 @@ class StickDisplay {
 
   // The largest scale up to maxScale at which text fits in maxWidth (1 when nothing fits).
   static uint8_t fitScale(const char *s, int16_t maxWidth, uint8_t maxScale) {
-    const int16_t n = static_cast<int16_t>(strlen(s));
+    return fitScaleFor(static_cast<int16_t>(strlen(s)), maxWidth, maxScale);
+  }
+
+  // The same for a text of n characters.
+  static uint8_t fitScaleFor(int16_t n, int16_t maxWidth, uint8_t maxScale) {
     for (uint8_t sc = maxScale; sc > 1; --sc)
       if (n * 4 * sc - sc <= maxWidth) return sc;
     return 1;
@@ -538,7 +552,7 @@ class StickDisplay {
     cmd(0xC3, {0x8A, 0x2A});
     cmd(0xC4, {0x8A, 0xEE});
     cmd(0xC5, {0x0E});
-    cmd(0x20, {});
+    cmd(0x21, {});  // inversion on: this panel shows black as white without it (as TFT_eSPI's 160x80 green-tab init)
     cmd(0x3A, {0x05});
     cmd(0xE0, {0x02, 0x1C, 0x07, 0x12, 0x37, 0x32, 0x29, 0x2D, 0x29, 0x25, 0x2B, 0x39, 0x00, 0x01, 0x03, 0x10});
     cmd(0xE1, {0x03, 0x1D, 0x07, 0x06, 0x2E, 0x2C, 0x29, 0x2D, 0x2E, 0x2E, 0x37, 0x3F, 0x00, 0x00, 0x02, 0x10});
@@ -940,6 +954,8 @@ bool sendHelloOk() {
   const int stayAwake = jsonBool(reply, "stay_awake");
   const int dropBlink = jsonBool(reply, "drop_blink");
   const int rotation = jsonInt(reply, "screen_rotation", -1);
+  String background;
+  const bool hasBackground = jsonString(reply, "screen_background", background);
   portENTER_CRITICAL(&sharedMux);
   bool changed = shared.mode != Mode::Managed;
   shared.mode = Mode::Managed;
@@ -948,6 +964,7 @@ bool sendHelloOk() {
   if (stayAwake >= 0) shared.stayAwake = stayAwake == 1;
   if (dropBlink >= 0) shared.dropBlink = dropBlink == 1;
   if (rotation >= 0) shared.rotation = static_cast<uint8_t>((rotation / 90) & 3);
+  if (hasBackground) shared.white = background == "white";
   if (hasName && name != shared.name) {
     strncpy(shared.name, name.c_str(), sizeof(shared.name) - 1);
     shared.name[sizeof(shared.name) - 1] = 0;
@@ -1046,6 +1063,7 @@ void runManaged(const InputEvent &e) {
   } else if (jsonString(reply, "label", label) && label.length() > 0) {
     // What the knob or button changed and its value now (ISO 800): its own screen while turning.
     jsonString(reply, "value", value);
+    const int width = jsonInt(reply, "value_width", 0);
     label = upper(label);
     value = upper(value);
     portENTER_CRITICAL(&sharedMux);
@@ -1053,6 +1071,7 @@ void runManaged(const InputEvent &e) {
     shared.knobLabel[sizeof(shared.knobLabel) - 1] = 0;
     strncpy(shared.knobValue, value.c_str(), sizeof(shared.knobValue) - 1);
     shared.knobValue[sizeof(shared.knobValue) - 1] = 0;
+    shared.knobWidth = static_cast<uint8_t>(constrain(width, 0, 19));
     ++shared.knobSeq;
     portEXIT_CRITICAL(&sharedMux);
   } else if (jsonString(reply, "text", text) && text.length() > 0) {
@@ -1238,6 +1257,7 @@ void networkTask(void *) {
       static bool sleepOn = false;
       if (!sleepOn) {
         sleepOn = true;
+        while (!screenReady) vTaskDelay(pdMS_TO_TICKS(10));  // the panel's pins set up first (else it can go white)
         enableAutoLightSleep();
       }
       MDNS.end();
@@ -1414,26 +1434,26 @@ void drawBatteryScreen() {
   const String key = String("B") + line1 + line2 + line3;
   if (key == lastDrawn) return;
   lastDrawn = key;
-  const uint16_t color = pct >= 0 && pct < 15 ? COLOR_RED : (pct >= 0 && pct < 35 ? COLOR_YELLOW : COLOR_GREEN);
-  screen.fill(COLOR_BLACK);
+  const uint16_t color = pct >= 0 && pct < 15 ? ink.red : (pct >= 0 && pct < 35 ? ink.yellow : ink.green);
+  screen.fill(ink.bg);
   if (screen.tall()) {
-    screen.rect(8, 24, 56, 28, COLOR_WHITE);
-    screen.rect(10, 26, 52, 24, COLOR_BLACK);
-    screen.rect(64, 32, 5, 12, COLOR_WHITE);
+    screen.rect(8, 24, 56, 28, ink.text);
+    screen.rect(10, 26, 52, 24, ink.bg);
+    screen.rect(64, 32, 5, 12, ink.text);
     if (pct > 0) screen.rect(12, 28, 48 * pct / 100, 20, color);
-    screen.centred(66, line1, COLOR_WHITE, StickDisplay::fitScale(line1, 76, 2));
-    screen.centred(88, line2, COLOR_GREY, 2);
-    screen.wrapped(110, line3, COLOR_GREY, 1, 3);
+    screen.centred(66, line1, ink.text, StickDisplay::fitScale(line1, 76, 2));
+    screen.centred(88, line2, ink.dim, 2);
+    screen.wrapped(110, line3, ink.dim, 1, 3);
     return;
   }
   // battery outline with fill
-  screen.rect(30, 6, 92, 34, COLOR_WHITE);
-  screen.rect(32, 8, 88, 30, COLOR_BLACK);
-  screen.rect(122, 15, 6, 16, COLOR_WHITE);
+  screen.rect(30, 6, 92, 34, ink.text);
+  screen.rect(32, 8, 88, 30, ink.bg);
+  screen.rect(122, 15, 6, 16, ink.text);
   if (pct > 0) screen.rect(34, 10, 84 * pct / 100, 26, color);
-  screen.centred(48, line1, COLOR_WHITE, 2);
-  screen.text(4, 66, line2, COLOR_GREY, 2);
-  screen.text(160 - static_cast<int16_t>(strlen(line3)) * 4 - 4, 70, line3, COLOR_GREY, 1);
+  screen.centred(48, line1, ink.text, 2);
+  screen.text(4, 66, line2, ink.dim, 2);
+  screen.text(160 - static_cast<int16_t>(strlen(line3)) * 4 - 4, 70, line3, ink.dim, 1);
 }
 
 // Top right on every screen: a battery symbol filled to the charge (blue while charging) and the time it runs
@@ -1477,22 +1497,21 @@ String fitLabel(const String &label, const BatteryBadge &badge) {
 
 void drawBatteryBadge(const BatteryBadge &badge, uint16_t bg) {
   if (badge.pct < 0) return;
-  const bool onRed = bg == COLOR_RED;
-  const uint16_t outline = onRed ? COLOR_WHITE : COLOR_GREY;
+  const uint16_t outline = ink.dim;
   const int16_t x = screen.width() - 4 - 16;  // 14 px body and a 2 px tip
   screen.rect(x, 3, 14, 7, outline);
   screen.rect(x + 1, 4, 12, 5, bg);
   screen.rect(x + 14, 5, 2, 3, outline);
-  const uint16_t fill = badge.charging ? COLOR_BLUE
-                        : badge.pct < 15 ? (onRed ? COLOR_WHITE : COLOR_RED)
-                        : badge.pct < 35 ? COLOR_YELLOW : COLOR_GREEN;
+  const uint16_t fill = badge.charging ? ink.blue
+                        : badge.pct < 15 ? ink.red
+                        : badge.pct < 35 ? ink.yellow : ink.green;
   const int16_t w = static_cast<int16_t>(10 * badge.pct / 100);
   if (w > 0) screen.rect(x + 2, 5, w, 3, fill);
   if (badge.minutes < 0) return;
   char text[12];
   snprintf(text, sizeof(text), "%d:%02d", badge.minutes / 60, badge.minutes % 60);
   const int16_t width = static_cast<int16_t>(strlen(text)) * 4 - 1;
-  screen.text(x - 4 - width, 4, text, onRed ? COLOR_WHITE : (badge.low ? COLOR_RED : COLOR_GREY), 1);
+  screen.text(x - 4 - width, 4, text, badge.low ? ink.red : ink.dim, 1);
 }
 
 // Searching: which network and port this stick belongs to, and three blue dots filling in turn.
@@ -1506,21 +1525,21 @@ void drawSearch(const char *title, const String &line1, const String &line2) {
                     lastDrawn.substring(0, lastDrawn.length() - 1) != key.substring(0, key.length() - 1);
   lastDrawn = key;
   if (full) {
-    screen.fill(COLOR_BLACK);
-    screen.text(4, 4, "APERTAR", COLOR_GREY, 1);
-    drawBatteryBadge(badge, COLOR_BLACK);
+    screen.fill(ink.bg);
+    screen.text(4, 4, "APERTAR", ink.dim, 1);
+    drawBatteryBadge(badge, ink.bg);
     if (screen.tall()) {
-      int16_t y = screen.wrapped(26, title, COLOR_WHITE, 2, 3);
-      y = screen.wrapped(y + 8, line1, COLOR_BLUE, 2, 2);
-      screen.wrapped(y + 8, line2, COLOR_GREY, 1, 3);
+      int16_t y = screen.wrapped(26, title, ink.text, 2, 3);
+      y = screen.wrapped(y + 8, line1, ink.blue, 2, 2);
+      screen.wrapped(y + 8, line2, ink.dim, 1, 3);
     } else {
-      screen.centred(16, title, COLOR_WHITE, 2);
-      screen.centred(34, line1.c_str(), COLOR_BLUE, 2);
-      screen.centred(52, line2.c_str(), COLOR_GREY, 1);
+      screen.centred(16, title, ink.text, 2);
+      screen.centred(34, line1.c_str(), ink.blue, 2);
+      screen.centred(52, line2.c_str(), ink.dim, 1);
     }
   }
   const int16_t dotsX = screen.width() / 2 - 18, dotsY = screen.height() - 16;
-  for (uint8_t i = 0; i < 3; ++i) screen.rect(dotsX + i * 14, dotsY, 8, 8, i < phase ? COLOR_BLUE : COLOR_BLACK);
+  for (uint8_t i = 0; i < 3; ++i) screen.rect(dotsX + i * 14, dotsY, 8, 8, i < phase ? ink.blue : ink.bg);
 }
 
 // Operating time left in minutes, from the battery percent and the 60 s average current.
@@ -1545,14 +1564,15 @@ void drawMain(const RemoteState &s) {
     return;
   }
   const char *big;
-  uint16_t bigColor, bg = COLOR_BLACK;
-  if (!configured()) { big = "EDIT CFG"; bigColor = COLOR_ORANGE; }
-  else if (!s.wifi) { big = "NO WIFI"; bigColor = COLOR_ORANGE; }
-  else if (!s.camera) { big = "NO CAMERA"; bigColor = COLOR_ORANGE; }
-  else if (s.mode == Mode::Managed && !s.used) { big = "NEW"; bigColor = COLOR_ORANGE; }
-  else if (s.standby) { big = "STANDBY"; bigColor = COLOR_GREY; }
-  else if (s.recording) { big = "REC"; bigColor = COLOR_RED; }  // black background, red REC
-  else { big = "READY"; bigColor = COLOR_GREEN; }
+  uint16_t bigColor;
+  const uint16_t bg = ink.bg;
+  if (!configured()) { big = "EDIT CFG"; bigColor = ink.orange; }
+  else if (!s.wifi) { big = "NO WIFI"; bigColor = ink.orange; }
+  else if (!s.camera) { big = "NO CAMERA"; bigColor = ink.orange; }
+  else if (s.mode == Mode::Managed && !s.used) { big = "NEW"; bigColor = ink.orange; }
+  else if (s.standby) { big = "STANDBY"; bigColor = ink.dim; }
+  else if (s.recording) { big = "REC"; bigColor = ink.red; }  // red REC on the background
+  else { big = "READY"; bigColor = ink.green; }
 
   const char *peak = !s.camera || !s.peakingKnown ? "" : (s.peaking ? "PEAKING ON" : "PEAKING OFF");
   const bool showMessage = s.messageAtMs != 0 && millis() - s.messageAtMs < MESSAGE_MS;
@@ -1566,41 +1586,41 @@ void drawMain(const RemoteState &s) {
   lastDrawn = key;
 
   screen.fill(bg);
-  const uint16_t bottomColor = showMessage || s.busy ? COLOR_WHITE : (s.peaking ? COLOR_GREEN : COLOR_GREY);
+  const uint16_t bottomColor = showMessage || s.busy ? ink.text : (s.peaking ? ink.green : ink.dim);
   if (screen.tall()) {
     // Portrait, 80 x 160: the badge on top, the name under it, the status in the middle, the line below it wrapped.
     drawBatteryBadge(badge, bg);
-    screen.centred(15, label.substring(0, 19).c_str(), bg == COLOR_RED ? COLOR_WHITE : COLOR_GREY, 1);
+    screen.centred(15, label.substring(0, 19).c_str(), ink.dim, 1);
     if (unused) {
       screen.centred(28, big, bigColor, StickDisplay::fitScale(big, 72, 5));
-      screen.wrapped(64, String("ID ") + upper(String(stickId)), COLOR_GREY, 1, 2);
-      screen.wrapped(92, showMessage ? String(s.message) : String("NAME IN WEBUI"), COLOR_WHITE, 2, 4);
+      screen.wrapped(64, String("ID ") + upper(String(stickId)), ink.dim, 1, 2);
+      screen.wrapped(92, showMessage ? String(s.message) : String("NAME IN WEBUI"), ink.text, 2, 4);
       return;
     }
     const uint8_t scale = StickDisplay::fitScale(big, 72, 5);
     screen.centred(64 - 5 * scale / 2, big, bigColor, scale);
-    screen.wrapped(108, bottom, bg == COLOR_RED ? COLOR_WHITE : bottomColor, 2, 3);
+    screen.wrapped(108, bottom, bottomColor, 2, 3);
     return;
   }
-  screen.text(4, 4, fitLabel(label, badge).c_str(), bg == COLOR_RED ? COLOR_WHITE : COLOR_GREY, 1);
+  screen.text(4, 4, fitLabel(label, badge).c_str(), ink.dim, 1);
   if (unused) {
     // A stick the camera has no name for: say so, with the id the WebUI lists it under.
     drawBatteryBadge(badge, bg);
     screen.centred(16, big, bigColor, 5);
-    screen.centred(48, (String("ID ") + upper(String(stickId))).c_str(), COLOR_GREY, 1);
-    screen.centred(62, showMessage ? s.message : "NAME IN WEBUI", COLOR_WHITE, 2);
+    screen.centred(48, (String("ID ") + upper(String(stickId))).c_str(), ink.dim, 1);
+    screen.centred(62, showMessage ? s.message : "NAME IN WEBUI", ink.text, 2);
     return;
   }
   drawBatteryBadge(badge, bg);
   const uint8_t scale = strlen(big) <= 5 ? 5 : 3;
   screen.centred(scale == 5 ? 22 : 28, big, bigColor, scale);
-  screen.centred(64, bottom.c_str(), bg == COLOR_RED ? COLOR_WHITE : bottomColor, 2);
+  screen.centred(64, bottom.c_str(), bottomColor, 2);
 }
 
 // While a knob turns (and after a press that changed a value): what it changes and the value now, large, and a
 // small red REC while the camera records. A new value redraws only the value band, so a fast turn does not flicker.
 void drawKnob(const RemoteState &s) {
-  const uint16_t bg = COLOR_BLACK;
+  const uint16_t bg = ink.bg;
   const String frame = String("K") + s.knobLabel + (s.recording ? "|R|" : "|-|");
   const String key = frame + s.knobValue;
   if (key == lastDrawn) return;
@@ -1614,36 +1634,49 @@ void drawKnob(const RemoteState &s) {
   const bool hasValue = s.knobValue[0] != 0;
   if (!sameFrame) {
     screen.fill(bg);
-    if (s.recording) screen.text(4, 4, "REC", COLOR_RED, 1);
+    if (s.recording) screen.text(4, 4, "REC", ink.red, 1);
     if (hasValue) {
       if (tall)
-        screen.centred(43, s.knobLabel, COLOR_GREY, StickDisplay::fitScale(s.knobLabel, W - 8, 2));
+        screen.centred(43, s.knobLabel, ink.dim, StickDisplay::fitScale(s.knobLabel, W - 8, 2));
       else
-        screen.centred(14, s.knobLabel, COLOR_GREY, StickDisplay::fitScale(s.knobLabel, W - 8, 2));
+        screen.centred(14, s.knobLabel, ink.dim, StickDisplay::fitScale(s.knobLabel, W - 8, 2));
     }
   } else {
     screen.rect(0, valueTop, W, valueHeight, bg);
   }
   const char *big = hasValue ? s.knobValue : s.knobLabel;
-  const uint8_t scale = StickDisplay::fitScale(big, W - 8, tall ? 4 : 5);
+  // One size for every value of the control: the size its widest form fits at (FOCUS 0.23-0.26M, from the camera),
+  // so the digits keep their size while the knob turns. Portrait: a range too wide for one line takes two.
+  const int16_t length = static_cast<int16_t>(strlen(big));
+  // The widest value seen for this label too, so a value without the camera's width (or wider than it) never makes the
+  // next ones grow back.
+  static String seenLabel;
+  static int16_t seenWidest = 0;
+  if (seenLabel != s.knobLabel) { seenLabel = s.knobLabel; seenWidest = 0; }
+  const int16_t widest = max<int16_t>(max<int16_t>(hasValue ? s.knobWidth : 0, length), seenWidest);
+  seenWidest = widest;
+  uint8_t scale = StickDisplay::fitScaleFor(widest, W - 8, tall ? 4 : 5);
+  if (tall && scale < 3) scale = max(scale, StickDisplay::fitScaleFor((widest + 1) / 2, W - 8, 4));
+  const bool fits = length * 4 * scale - scale <= W - 8;
   const char *dash = big[0] ? strchr(big + 1, '-') : nullptr;
-  if (tall && scale < 3 && dash) {
+  if (tall && !fits && dash) {
     // Portrait, a range (2.2-6.5M): two lines, broken after the dash.
     const String first = String(big).substring(0, dash - big + 1), second = String(dash + 1);
-    const uint8_t sc = min(StickDisplay::fitScale(first.c_str(), W - 8, 4), StickDisplay::fitScale(second.c_str(), W - 8, 4));
-    screen.centred(valueTop, first.c_str(), COLOR_WHITE, sc);
-    screen.centred(valueTop + 7 * sc, second.c_str(), COLOR_WHITE, sc);
+    const uint8_t sc = min<uint8_t>(scale, min(StickDisplay::fitScale(first.c_str(), W - 8, 4), StickDisplay::fitScale(second.c_str(), W - 8, 4)));
+    screen.centred(valueTop, first.c_str(), ink.text, sc);
+    screen.centred(valueTop + 7 * sc, second.c_str(), ink.text, sc);
     return;
   }
-  screen.centred(tall ? valueTop : valueTop + (valueHeight - 5 * scale) / 2, big, COLOR_WHITE, scale);
+  if (!fits) scale = StickDisplay::fitScale(big, W - 8, scale);  // wider than the camera said: smaller
+  screen.centred(tall ? valueTop : valueTop + (valueHeight - 5 * scale) / 2, big, ink.text, scale);
 }
 
 void goDeepSleep() {
   Serial.println("deep sleep: press A to wake");
   wakeScreen();
-  screen.fill(COLOR_BLACK);
-  screen.centred(screen.height() / 2 - 18, "SLEEP", COLOR_GREY, StickDisplay::fitScale("SLEEP", screen.width() - 8, 4));
-  screen.wrapped(screen.height() / 2 + 20, "PRESS A TO WAKE", COLOR_GREY, 1, 2);
+  screen.fill(ink.bg);
+  screen.centred(screen.height() / 2 - 18, "SLEEP", ink.dim, StickDisplay::fitScale("SLEEP", screen.width() - 8, 4));
+  screen.wrapped(screen.height() / 2 + 20, "PRESS A TO WAKE", ink.dim, 1, 2);
   delay(1500);
   digitalWrite(REC_LED_PIN, REC_LED_OFF);
   pmu.backlight(false);
@@ -1960,6 +1993,7 @@ void loadOrientation();
 
 void setup() {
   Serial.begin(115200);
+  esp_log_level_set("gpio", ESP_LOG_WARN);  // the pot's analog read logs a line every 50 ms at INFO
   setCpuFrequencyMhz(80);
   pinMode(REC_LED_PIN, OUTPUT);
   digitalWrite(REC_LED_PIN, REC_LED_OFF);
@@ -1984,6 +2018,7 @@ void setup() {
     xTaskCreatePinnedToCore(networkTask, "net", 8192, nullptr, 1, nullptr, 0);
   }
   screen.begin();  // after the network task starts: Wi-Fi comes up during the panel's 0.8 s of init
+  screenReady = true;
   // A wake from deep sleep by button A is a wake, not a record press (A is still down: begin() skips it).
 }
 
@@ -2003,13 +2038,26 @@ void loadOrientation() {
   shownRotation = store.getUChar("rot", 0) & 3;
   shared.rotation = shownRotation;
   screen.orient(shownRotation);
+  shared.white = store.getBool("white", false);
+  ink = shared.white ? INK_ON_WHITE : INK_ON_BLACK;
+  Serial.printf("screen: turned %u x 90, %s background (from flash)\n", shownRotation, shared.white ? "white" : "black");
+}
+
+// The background from the WebUI (black or white), kept in flash (written only on a change).
+void applyBackground(bool white) {
+  if (white == (ink.bg == COLOR_WHITE)) return;
+  ink = white ? INK_ON_WHITE : INK_ON_BLACK;
+  if (screenOn) screen.fill(ink.bg);
+  lastDrawn = "";
+  store.putBool("white", white);
+  Serial.printf("screen: %s background (from the camera)\n", white ? "white" : "black");
 }
 
 void applyOrientation(uint8_t rotation) {
   if (rotation == shownRotation) return;
   shownRotation = rotation;
   screen.orient(rotation);
-  if (screenOn) screen.fill(COLOR_BLACK);
+  if (screenOn) screen.fill(ink.bg);
   lastDrawn = "";
   store.putUChar("rot", rotation);
 }
@@ -2165,6 +2213,7 @@ void loop() {
   }
   if (s.camera) lastCameraSeenMs = millis();
   applyOrientation(s.rotation);
+  applyBackground(s.white);
   if (s.knobSeq != lastKnobSeq) {
     lastKnobSeq = s.knobSeq;
     knobUntilMs = millis() + KNOB_SCREEN_MS;
@@ -2190,6 +2239,8 @@ void loop() {
       }
       drawMain(s);
     }
+    // While it looks for the Wi-Fi the screen stays on; the 15 s start once the Wi-Fi is found.
+    if (configured() && !s.wifi) lastActivityMs = millis();
     if (!s.busy && millis() - lastActivityMs > SCREEN_ON_MS) sleepScreen();
   }
 
