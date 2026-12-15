@@ -480,9 +480,10 @@ class StickDisplay {
     if (w <= 0 || h <= 0) return;
     int16_t px = x, py = y, pw = w, ph = h;
     switch (rot_) {
-      case 1: px = y; py = 80 - x - w; pw = h; ph = w; break;
+      // The stick turned right (1) draws turned left on the panel, and the other way round, so the text stays upright.
+      case 1: px = 160 - y - h; py = x; pw = h; ph = w; break;
       case 2: px = 160 - x - w; py = 80 - y - h; break;
-      case 3: px = 160 - y - h; py = x; pw = h; ph = w; break;
+      case 3: px = y; py = 80 - x - w; pw = h; ph = w; break;
       default: break;
     }
     window(px, py, px + pw - 1, py + ph - 1);
