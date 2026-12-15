@@ -1598,7 +1598,7 @@ void drawMain(const RemoteState &s) {
       return;
     }
     const uint8_t scale = StickDisplay::fitScale(big, 72, 5);
-    screen.centred(64 - 5 * scale / 2, big, bigColor, scale);
+    screen.centred(67 - 5 * scale / 2, big, bigColor, scale);
     screen.wrapped(108, bottom, bottomColor, 2, 3);
     return;
   }
@@ -1613,7 +1613,7 @@ void drawMain(const RemoteState &s) {
   }
   drawBatteryBadge(badge, bg);
   const uint8_t scale = strlen(big) <= 5 ? 5 : 3;
-  screen.centred(scale == 5 ? 22 : 28, big, bigColor, scale);
+  screen.centred(scale == 5 ? 25 : 31, big, bigColor, scale);
   screen.centred(64, bottom.c_str(), bottomColor, 2);
 }
 
@@ -1629,7 +1629,7 @@ void drawKnob(const RemoteState &s) {
   const int16_t W = screen.width(), H = screen.height();
   const bool tall = screen.tall();
   // Portrait: the label and the value 19 px below it, as one group; landscape: the value centred under the label.
-  const int16_t valueTop = tall ? 72 : 24;
+  const int16_t valueTop = tall ? 72 : 28;
   const int16_t valueHeight = H - valueTop - (tall ? 8 : 0);
   const bool hasValue = s.knobValue[0] != 0;
   if (!sameFrame) {
@@ -1637,9 +1637,9 @@ void drawKnob(const RemoteState &s) {
     if (s.recording) screen.text(4, 4, "REC", ink.red, 1);
     if (hasValue) {
       if (tall)
-        screen.centred(43, s.knobLabel, ink.dim, StickDisplay::fitScale(s.knobLabel, W - 8, 2));
+        screen.centred(47, s.knobLabel, ink.dim, StickDisplay::fitScale(s.knobLabel, W - 8, 2));
       else
-        screen.centred(14, s.knobLabel, ink.dim, StickDisplay::fitScale(s.knobLabel, W - 8, 2));
+        screen.centred(18, s.knobLabel, ink.dim, StickDisplay::fitScale(s.knobLabel, W - 8, 2));
     }
   } else {
     screen.rect(0, valueTop, W, valueHeight, bg);
