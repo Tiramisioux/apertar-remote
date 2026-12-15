@@ -32,7 +32,6 @@
 #include <HTTPClient.h>
 #include <SPI.h>
 #include <WiFi.h>
-#include <WiFiMulti.h>
 #include <WebServer.h>
 #include <Wire.h>
 #include <ctype.h>
@@ -91,7 +90,8 @@ namespace {
 // ---------------------------------------------------------------- settings
 
 constexpr uint32_t FAST_POLL_ACTIVE_MS = 300;     // record state while the screen is on or recording
-constexpr uint32_t FAST_POLL_IDLE_MS = 1000;      // record state with the screen off, only for the tally LED
+constexpr uint32_t FAST_POLL_TALLY_MS = 1000;     // screen off, recording: the tally goes out within a second
+constexpr uint32_t FAST_POLL_IDLE_MS = 2000;      // screen off, not recording: the tally lights within 2 s
 constexpr uint32_t STATE_POLL_MS = 3000;          // full state (standby, peaking) while the screen is on
 constexpr uint32_t REPORT_EVERY_MS = 60UL * 1000UL;  // battery report to the camera; quiet in between
 constexpr uint32_t HTTP_TIMEOUT_MS = 1500;
@@ -99,6 +99,7 @@ constexpr uint32_t CONTACT_LOST_MS = 4000;        // no answer this long: the LE
 constexpr uint32_t SCREEN_ON_MS = 15000;          // screen stays on this long after a press or a change
 constexpr uint32_t MESSAGE_MS = 2500;
 constexpr uint32_t BATTERY_SCREEN_MS = 4000;
+constexpr uint32_t KNOB_SCREEN_MS = 1500;          // a knob's label and value stay this long after the last turn
 constexpr uint32_t DEEP_SLEEP_AFTER_MS = 5UL * 60UL * 1000UL;  // no camera this long: deep sleep
 constexpr bool AUTO_LIGHT_SLEEP = true;
 constexpr uint32_t BUTTON_DEBOUNCE_MS = 25;
@@ -238,6 +239,10 @@ struct RemoteState {
   uint32_t identifySeq = 0;  // bumps when the WebUI asks the stick to show itself (Identify)
   char message[24] = {0};
   uint32_t messageAtMs = 0;
+  uint8_t rotation = 0;      // the screen, set in the WebUI: 0..3 = turned 0/90/180/270 degrees clockwise
+  char knobLabel[16] = {0};  // the camera's answer to a turn or press: what changed and its value now
+  char knobValue[20] = {0};
+  uint32_t knobSeq = 0;
 };
 char stickId[13] = "";       // the Wi-Fi MAC as 12 hex digits
 
@@ -365,8 +370,8 @@ class PmuControl {
     wire_.begin(PMU_SDA_PIN, PMU_SCL_PIN, 400000);
     writeByte(0x10, 0xFF);
     writeByte(0x28, 0xCC);
-    writeByte(0x84, 0xF2);
-    writeByte(0x82, 0xFF);
+    writeByte(0x84, 0x32);  // ADC at 25 Hz (was 200 Hz): the battery is read once a second
+    writeByte(0x82, 0xC0);  // ADCs for battery voltage and current only
     writeByte(0x33, 0xC0);
     writeByte(0x12, (readByte(0x12) & 0xEF) | 0x4D);
     writeByte(0x36, 0x0C);
@@ -380,15 +385,18 @@ class PmuControl {
     backlight(true);
   }
 
+  // LDO2 drives the backlight: off, it is switched off (register 0x12 bit 2), not only set to its lowest 1.8 V.
   void backlight(bool on) {
     const uint8_t buf = readByte(0x28);
     if (!on) {
       writeByte(0x28, buf & 0x0F);
+      writeByte(0x12, readByte(0x12) & ~0x04);
       return;
     }
     int mv = map(SCREEN_BRIGHTNESS_PERCENT, 0, 100, 2500, 3200);
     const uint8_t step = mv < 1800 ? 0 : static_cast<uint8_t>((mv - 1800) / 100);
     writeByte(0x28, (buf & 0x0F) | (step << 4));
+    writeByte(0x12, readByte(0x12) | 0x04);
   }
 
   uint16_t batteryMillivolts() {
@@ -444,20 +452,35 @@ class StickDisplay {
     if (!on) delay(120);
   }
 
-  void fill(uint16_t color) { rect(0, 0, 160, 80, color); }
+  // The screen as the viewer sees it: turned rotation x 90 degrees clockwise (1 and 3: 80 x 160, portrait).
+  // Drawing is in these coordinates; rect() maps each rectangle onto the 160 x 80 panel.
+  void orient(uint8_t rotation) { rot_ = rotation & 3; }
+  int16_t width() const { return rot_ & 1 ? 80 : 160; }
+  int16_t height() const { return rot_ & 1 ? 160 : 80; }
+  bool tall() const { return rot_ & 1; }
+
+  void fill(uint16_t color) { rect(0, 0, width(), height(), color); }
 
   void rect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color) {
+    const int16_t lw = width(), lh = height();
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
-    if (x + w > 160) w = 160 - x;
-    if (y + h > 80) h = 80 - y;
+    if (x + w > lw) w = lw - x;
+    if (y + h > lh) h = lh - y;
     if (w <= 0 || h <= 0) return;
-    window(x, y, x + w - 1, y + h - 1);
+    int16_t px = x, py = y, pw = w, ph = h;
+    switch (rot_) {
+      case 1: px = y; py = 80 - x - w; pw = h; ph = w; break;
+      case 2: px = 160 - x - w; py = 80 - y - h; break;
+      case 3: px = 160 - y - h; py = x; pw = h; ph = w; break;
+      default: break;
+    }
+    window(px, py, px + pw - 1, py + ph - 1);
     begin(true);
     // Byte-swapped as in the verified Sony tally driver: without it the panel shows wrong colours (blue as red).
     const uint16_t panel = static_cast<uint16_t>((color << 8) | (color >> 8));
     const uint8_t hi = panel >> 8, lo = panel & 0xFF;
-    for (uint32_t i = 0; i < static_cast<uint32_t>(w) * h; ++i) {
+    for (uint32_t i = 0; i < static_cast<uint32_t>(pw) * ph; ++i) {
       spi_->transfer(hi);
       spi_->transfer(lo);
     }
@@ -477,7 +500,28 @@ class StickDisplay {
 
   void centred(int16_t y, const char *s, uint16_t color, uint8_t scale) {
     const int16_t w = static_cast<int16_t>(strlen(s)) * 4 * scale - scale;
-    text((160 - w) / 2, y, s, color, scale);
+    text((width() - w) / 2, y, s, color, scale);
+  }
+
+  // The largest scale up to maxScale at which text fits in maxWidth (1 when nothing fits).
+  static uint8_t fitScale(const char *s, int16_t maxWidth, uint8_t maxScale) {
+    const int16_t n = static_cast<int16_t>(strlen(s));
+    for (uint8_t sc = maxScale; sc > 1; --sc)
+      if (n * 4 * sc - sc <= maxWidth) return sc;
+    return 1;
+  }
+
+  // Centred lines from y, wrapped at spaces: the largest scale up to maxScale that needs at most maxLines lines.
+  // Returns the y below the last line.
+  int16_t wrapped(int16_t y, const String &text, uint16_t color, uint8_t maxScale, uint8_t maxLines) {
+    String lines[4];
+    uint8_t count = 0, scale = maxScale;
+    for (; scale >= 1; --scale) {
+      count = wrap(text, (width() - 4 + scale) / (4 * scale), lines, maxLines);
+      if (count <= maxLines || scale == 1) break;
+    }
+    for (uint8_t i = 0; i < count && i < maxLines; ++i, y += 7 * scale) centred(y, lines[i].c_str(), color, scale);
+    return y;
   }
 
  private:
@@ -520,7 +564,7 @@ class StickDisplay {
         {'U', {5, 5, 5, 5, 7}}, {'V', {5, 5, 5, 5, 2}}, {'W', {5, 5, 7, 7, 5}}, {'X', {5, 5, 2, 5, 5}},
         {'Y', {5, 5, 2, 2, 2}}, {'Z', {7, 1, 2, 4, 7}}, {'0', {7, 5, 5, 5, 7}}, {'1', {2, 6, 2, 2, 7}},
         {'2', {6, 1, 7, 4, 7}}, {'3', {6, 1, 7, 1, 6}}, {'4', {5, 5, 7, 1, 1}}, {'5', {7, 4, 7, 1, 6}},
-        {'6', {3, 4, 6, 5, 2}}, {'7', {7, 1, 2, 4, 4}}, {'8', {7, 5, 7, 5, 7}}, {'9', {2, 5, 3, 1, 6}},
+        {'6', {7, 4, 7, 5, 7}}, {'7', {7, 1, 2, 4, 4}}, {'8', {7, 5, 7, 5, 7}}, {'9', {7, 5, 7, 1, 7}},
         {'-', {0, 0, 7, 0, 0}}, {':', {0, 2, 0, 2, 0}}, {'.', {0, 0, 0, 0, 2}}, {'/', {1, 1, 2, 4, 4}},
         {'?', {6, 1, 2, 0, 2}}, {'%', {5, 1, 2, 4, 5}}, {'+', {0, 2, 7, 2, 0}}, {'!', {2, 2, 2, 0, 2}}, {'_', {0, 0, 0, 0, 7}}, {'#', {5, 7, 5, 7, 5}},
     };
@@ -549,7 +593,39 @@ class StickDisplay {
     digitalWrite(TFT_CS_PIN, HIGH);
     spi_->endTransaction();
   }
+  // Greedy word wrap at perLine characters (a longer word is cut). Returns the number of lines it needs.
+  static uint8_t wrap(const String &text, int perLine, String *out, uint8_t maxOut) {
+    uint8_t count = 0;
+    String line;
+    int at = 0;
+    const int n = text.length();
+    while (at < n) {
+      while (at < n && text[at] == ' ') ++at;
+      if (at >= n) break;
+      int end = text.indexOf(' ', at);
+      if (end < 0) end = n;
+      String word = text.substring(at, end);
+      at = end;
+      while (static_cast<int>(word.length()) > perLine) {  // a word wider than the line: cut it
+        if (line.length()) { if (count < maxOut) out[count] = line; ++count; line = ""; }
+        if (count < maxOut) out[count] = word.substring(0, perLine);
+        ++count;
+        word = word.substring(perLine);
+      }
+      if (!word.length()) continue;
+      if (line.length() && static_cast<int>(line.length() + 1 + word.length()) > perLine) {
+        if (count < maxOut) out[count] = line;
+        ++count;
+        line = "";
+      }
+      line += line.length() ? " " + word : word;
+    }
+    if (line.length()) { if (count < maxOut) out[count] = line; ++count; }
+    return count;
+  }
+
   SPIClass *spi_ = nullptr;
+  uint8_t rot_ = 0;
 };
 
 GestureButton buttonA(BUTTON_A_PIN);
@@ -559,7 +635,6 @@ StickDisplay screen;
 
 // ---------------------------------------------------------------- network task
 
-WiFiMulti wifiMulti;
 IPAddress cameraIp;
 bool cameraIpKnown = false;
 bool bufferRouteMissing = false;  // upstream builds without GET /api/buffer: use /api/state
@@ -694,6 +769,17 @@ int jsonBool(const String &body, const char *key) {
   if (body.startsWith("true", at) || body.startsWith("\"true\"", at)) return 1;
   if (body.startsWith("false", at) || body.startsWith("\"false\"", at)) return 0;
   return -1;
+}
+
+// "key":123 or "key":"123"; fallback when the key is missing.
+int jsonInt(const String &body, const char *key, int fallback) {
+  const String k = String("\"") + key + "\":";
+  int at = body.indexOf(k);
+  if (at < 0) return fallback;
+  at += k.length();
+  while (at < static_cast<int>(body.length()) && (body[at] == ' ' || body[at] == '"')) ++at;
+  if (at >= static_cast<int>(body.length()) || !(isdigit(body[at]) || body[at] == '-')) return fallback;
+  return body.substring(at).toInt();
 }
 
 bool jsonString(const String &body, const char *key, String &out) {
@@ -853,6 +939,7 @@ bool sendHelloOk() {
   const int tally = jsonBool(reply, "tally");
   const int stayAwake = jsonBool(reply, "stay_awake");
   const int dropBlink = jsonBool(reply, "drop_blink");
+  const int rotation = jsonInt(reply, "screen_rotation", -1);
   portENTER_CRITICAL(&sharedMux);
   bool changed = shared.mode != Mode::Managed;
   shared.mode = Mode::Managed;
@@ -860,6 +947,7 @@ bool sendHelloOk() {
   if (tally >= 0) shared.tally = tally == 1;
   if (stayAwake >= 0) shared.stayAwake = stayAwake == 1;
   if (dropBlink >= 0) shared.dropBlink = dropBlink == 1;
+  if (rotation >= 0) shared.rotation = static_cast<uint8_t>((rotation / 90) & 3);
   if (hasName && name != shared.name) {
     strncpy(shared.name, name.c_str(), sizeof(shared.name) - 1);
     shared.name[sizeof(shared.name) - 1] = 0;
@@ -947,18 +1035,34 @@ void runManaged(const InputEvent &e) {
   const bool ok = postCommand(json, error, &reply);
   Serial.printf("%s %s: %s in %lu ms\n", e.input, e.kind == InputKind::Gesture ? GESTURE_NAMES[static_cast<int>(e.gesture)] : "turn",
                 ok ? "answered" : error.c_str(), static_cast<unsigned long>(millis() - sentMs));
-  String text, local;
+  String text, local, label, value;
   if (ok && jsonString(reply, "local", local) && local == "battery") {
     portENTER_CRITICAL(&sharedMux);
     ++shared.batterySeq;
     portEXIT_CRITICAL(&sharedMux);
   }
-  if (!ok)
+  if (!ok) {
     setMessage(upper(error).c_str());
-  else if (jsonString(reply, "text", text) && text.length() > 0)
+  } else if (jsonString(reply, "label", label) && label.length() > 0) {
+    // What the knob or button changed and its value now (ISO 800): its own screen while turning.
+    jsonString(reply, "value", value);
+    label = upper(label);
+    value = upper(value);
+    portENTER_CRITICAL(&sharedMux);
+    strncpy(shared.knobLabel, label.c_str(), sizeof(shared.knobLabel) - 1);
+    shared.knobLabel[sizeof(shared.knobLabel) - 1] = 0;
+    strncpy(shared.knobValue, value.c_str(), sizeof(shared.knobValue) - 1);
+    shared.knobValue[sizeof(shared.knobValue) - 1] = 0;
+    ++shared.knobSeq;
+    portEXIT_CRITICAL(&sharedMux);
+  } else if (jsonString(reply, "text", text) && text.length() > 0) {
     setMessage(upper(text).c_str());
-  sendHello();  // the state after the action
-  if (!quiet) setBusy(false);
+  }
+  // The state after a press; turns go on at once (the next poll or report brings the state).
+  if (!quiet) {
+    sendHello();
+    setBusy(false);
+  }
 }
 
 void handleInput(const InputEvent &e) {
@@ -1035,7 +1139,67 @@ void radioQuietWhenDone() {
   }
 }
 
+// Fast join: the network, channel and access point of the last join, in RTC memory (kept through deep sleep) and
+// flash (kept through power off). A join to a known channel and BSSID skips the scan of every channel that
+// WiFiMulti made before each attempt (2-3 s): about 0.5 s from the start of the join to the access point.
+// When it fails, each configured network is joined the normal way.
+RTC_DATA_ATTR uint8_t joinedBssid[6];
+RTC_DATA_ATTR int32_t joinedChannel = 0;
+RTC_DATA_ATTR int8_t joinedNet = -1;
+Preferences wifiStore;
+
+bool waitJoined(uint32_t ms) {
+  const uint32_t start = millis();
+  while (millis() - start < ms) {
+    if (WiFi.status() == WL_CONNECTED) return true;
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+  return false;
+}
+
+void rememberJoin(int8_t net) {
+  const uint8_t *bssid = WiFi.BSSID();
+  const int32_t channel = WiFi.channel();
+  if (!bssid || channel <= 0) return;
+  if (net == joinedNet && channel == joinedChannel && memcmp(bssid, joinedBssid, 6) == 0) return;
+  joinedNet = net;
+  joinedChannel = channel;
+  memcpy(joinedBssid, bssid, 6);
+  wifiStore.putChar("net", net);
+  wifiStore.putInt("ch", channel);
+  wifiStore.putBytes("bssid", joinedBssid, 6);
+}
+
+bool joinWifi() {
+  const char *ssids[2] = {APERTAR_WIFI_SSID, APERTAR_WIFI2_SSID};
+  const char *passwords[2] = {APERTAR_WIFI_PASSWORD, APERTAR_WIFI2_PASSWORD};
+  const int8_t nets = strlen(APERTAR_WIFI2_SSID) > 0 ? 2 : 1;
+  const uint32_t started = millis();
+  if (joinedNet >= 0 && joinedNet < nets && joinedChannel > 0) {
+    WiFi.begin(ssids[joinedNet], passwords[joinedNet], joinedChannel, joinedBssid);
+    // A join to a known access point with DHCP takes about 1.5 s. After a restart without a goodbye (reset, power
+    // button) the camera's hotspot keeps the old session for about 40 s and lets a new join wait meanwhile.
+    if (waitJoined(3000)) {
+      Serial.printf("Wi-Fi joined in %lu ms (known channel %ld)\n", static_cast<unsigned long>(millis() - started),
+                    static_cast<long>(joinedChannel));
+      return true;
+    }
+    WiFi.disconnect();
+  }
+  for (int8_t i = 0; i < nets; ++i) {
+    WiFi.begin(ssids[i], passwords[i]);
+    if (waitJoined(6000)) {
+      rememberJoin(i);
+      Serial.printf("Wi-Fi joined in %lu ms (scan)\n", static_cast<unsigned long>(millis() - started));
+      return true;
+    }
+    WiFi.disconnect();
+  }
+  return false;
+}
+
 void networkTask(void *) {
+  WiFi.persistent(false);  // the credentials come from config.h; no flash write at each join
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(APERTAR_REMOTE_NAME);
   // Min modem sleep: the radio wakes at every DTIM beacon. Max modem sleep (wake every few beacons) with a
@@ -1043,12 +1207,16 @@ void networkTask(void *) {
   // on 2026-12-14 (brcmf_fw_crashed, BCM43455 7.45.265); firmware 1, polling every second, had none in a week.
   // Automatic light sleep needs CONFIG_PM_ENABLE, which the prebuilt Arduino cores leave out.
   WiFi.setSleep(WIFI_PS_MIN_MODEM);
-  wifiMulti.addAP(APERTAR_WIFI_SSID, APERTAR_WIFI_PASSWORD);
-  if (strlen(APERTAR_WIFI2_SSID) > 0) wifiMulti.addAP(APERTAR_WIFI2_SSID, APERTAR_WIFI2_PASSWORD);
+  wifiStore.begin("wifi", false);
+  if (joinedChannel <= 0) {  // a power-on start: RTC memory is empty, flash has the last join
+    joinedNet = wifiStore.getChar("net", -1);
+    joinedChannel = wifiStore.getInt("ch", 0);
+    if (wifiStore.getBytes("bssid", joinedBssid, 6) != 6) joinedChannel = 0;
+  }
 
   uint32_t lastFast = 0, lastState = 0, lastFind = 0, lastReport = 0;
   for (;;) {
-    if (wifiMulti.run(8000) != WL_CONNECTED) {
+    if (WiFi.status() != WL_CONNECTED && !joinWifi()) {
       if (wasConnected) Serial.println("Wi-Fi lost");
       wasConnected = false;
       cameraIpKnown = false;
@@ -1059,7 +1227,7 @@ void networkTask(void *) {
       InputEvent dropped;
       while (xQueueReceive(actionQueue, &dropped, 0) == pdTRUE)
         if (dropped.kind == InputKind::Gesture) setMessage("NO WIFI");
-      vTaskDelay(pdMS_TO_TICKS(1000));
+      vTaskDelay(pdMS_TO_TICKS(300));
       continue;
     }
     if (!wasConnected) {
@@ -1104,14 +1272,16 @@ void networkTask(void *) {
     portENTER_CRITICAL(&sharedMux);
     const bool screenLit = screenIsOn;
     portEXIT_CRITICAL(&sharedMux);
-    if (screenLit || now.stayAwake) radioFast();
+    // Power saving stays on while the screen is merely lit (each poll waits for a beacon, under 0.2 s); presses
+    // turn it off for 3 s (radioFast in the input path), stay awake for good.
+    if (now.stayAwake) radioFast();
     radioQuietWhenDone();
     // Live only while someone looks or the tally needs it; otherwise quiet until the next report or press.
     const bool live = screenLit || now.busy || (now.tally && now.used);
     const uint32_t t = millis();
     uint32_t wait;
     if (live) {
-      const uint32_t every = screenLit || now.recording ? FAST_POLL_ACTIVE_MS : FAST_POLL_IDLE_MS;
+      const uint32_t every = screenLit ? FAST_POLL_ACTIVE_MS : (now.recording ? FAST_POLL_TALLY_MS : FAST_POLL_IDLE_MS);
       wait = lastFast + every > t ? lastFast + every - t : 0;
     } else {
       wait = lastReport + REPORT_EVERY_MS > t ? lastReport + REPORT_EVERY_MS - t : 0;
@@ -1129,9 +1299,18 @@ void networkTask(void *) {
     portEXIT_CRITICAL(&sharedMux);
     if (got) {
       radioFast();
+      const bool knob = input.kind == InputKind::Turn || input.kind == InputKind::Value;
+      if (knob) {
+        // Turns that queued while the last one was on its way go as one: the steps added up, the newest pot value.
+        InputEvent next;
+        while (xQueuePeek(actionQueue, &next, 0) == pdTRUE && next.kind == input.kind &&
+               strcmp(next.input, input.input) == 0 && xQueueReceive(actionQueue, &next, 0) == pdTRUE)
+          input.amount = input.kind == InputKind::Turn ? static_cast<int16_t>(constrain(input.amount + next.amount, -100, 100))
+                                                       : next.amount;
+      }
       handleInput(input);
       lastFast = lastState = millis();
-      if (now.mode == Mode::Managed) lastReport = millis();  // runManaged ended with a hello
+      if (now.mode == Mode::Managed && !knob) lastReport = millis();  // runManaged ended with a hello
       continue;
     }
     lastFast = millis();
@@ -1237,6 +1416,16 @@ void drawBatteryScreen() {
   lastDrawn = key;
   const uint16_t color = pct >= 0 && pct < 15 ? COLOR_RED : (pct >= 0 && pct < 35 ? COLOR_YELLOW : COLOR_GREEN);
   screen.fill(COLOR_BLACK);
+  if (screen.tall()) {
+    screen.rect(8, 24, 56, 28, COLOR_WHITE);
+    screen.rect(10, 26, 52, 24, COLOR_BLACK);
+    screen.rect(64, 32, 5, 12, COLOR_WHITE);
+    if (pct > 0) screen.rect(12, 28, 48 * pct / 100, 20, color);
+    screen.centred(66, line1, COLOR_WHITE, StickDisplay::fitScale(line1, 76, 2));
+    screen.centred(88, line2, COLOR_GREY, 2);
+    screen.wrapped(110, line3, COLOR_GREY, 1, 3);
+    return;
+  }
   // battery outline with fill
   screen.rect(30, 6, 92, 34, COLOR_WHITE);
   screen.rect(32, 8, 88, 30, COLOR_BLACK);
@@ -1247,11 +1436,71 @@ void drawBatteryScreen() {
   screen.text(160 - static_cast<int16_t>(strlen(line3)) * 4 - 4, 70, line3, COLOR_GREY, 1);
 }
 
+// Top right on every screen: a battery symbol filled to the charge (blue while charging) and the time it runs
+// on battery as h:mm (on USB: from the draw measured earlier). Red text: about LOW_BATTERY_MINUTES left.
+struct BatteryBadge {
+  int pct = -1;
+  int minutes = -1;
+  bool charging = false;
+  bool low = false;
+  String key() const { return String(pct < 0 ? -1 : pct / 5) + "/" + minutes + (charging ? "c" : "") + (low ? "l" : ""); }
+};
+
+BatteryBadge batteryBadge() {
+  portENTER_CRITICAL(&sharedMux);
+  const BatteryFacts b = battery;
+  portEXIT_CRITICAL(&sharedMux);
+  BatteryBadge badge;
+  badge.pct = batteryPercentOf(b.mv);
+  if (badge.pct < 0) return badge;
+  const int left = minutesLeftOf(b);
+  badge.minutes = b.usb || left < 0 ? minutesOnBatteryOf(b) : left;
+  badge.charging = b.usb && b.charging;
+  badge.low = !b.usb && left >= 0 && left <= LOW_BATTERY_MINUTES;
+  return badge;
+}
+
+// The badge's width from the right margin, so a name beside it can stop short of it.
+int16_t badgeWidth(const BatteryBadge &badge) {
+  if (badge.pct < 0) return 0;
+  if (badge.minutes < 0) return 16;
+  char text[12];
+  snprintf(text, sizeof(text), "%d:%02d", badge.minutes / 60, badge.minutes % 60);
+  return 16 + 4 + static_cast<int16_t>(strlen(text)) * 4 - 1;
+}
+
+// The stick's name top left, cut short of the battery badge (4 px margins, 6 px apart).
+String fitLabel(const String &label, const BatteryBadge &badge) {
+  const int chars = (screen.width() - 8 - badgeWidth(badge) - 6 + 1) / 4;
+  return static_cast<int>(label.length()) > chars ? label.substring(0, chars > 0 ? chars : 0) : label;
+}
+
+void drawBatteryBadge(const BatteryBadge &badge, uint16_t bg) {
+  if (badge.pct < 0) return;
+  const bool onRed = bg == COLOR_RED;
+  const uint16_t outline = onRed ? COLOR_WHITE : COLOR_GREY;
+  const int16_t x = screen.width() - 4 - 16;  // 14 px body and a 2 px tip
+  screen.rect(x, 3, 14, 7, outline);
+  screen.rect(x + 1, 4, 12, 5, bg);
+  screen.rect(x + 14, 5, 2, 3, outline);
+  const uint16_t fill = badge.charging ? COLOR_BLUE
+                        : badge.pct < 15 ? (onRed ? COLOR_WHITE : COLOR_RED)
+                        : badge.pct < 35 ? COLOR_YELLOW : COLOR_GREEN;
+  const int16_t w = static_cast<int16_t>(10 * badge.pct / 100);
+  if (w > 0) screen.rect(x + 2, 5, w, 3, fill);
+  if (badge.minutes < 0) return;
+  char text[12];
+  snprintf(text, sizeof(text), "%d:%02d", badge.minutes / 60, badge.minutes % 60);
+  const int16_t width = static_cast<int16_t>(strlen(text)) * 4 - 1;
+  screen.text(x - 4 - width, 4, text, onRed ? COLOR_WHITE : (badge.low ? COLOR_RED : COLOR_GREY), 1);
+}
+
 // Searching: which network and port this stick belongs to, and three blue dots filling in turn.
 // Each stick is set up for one camera (its hotspot name and WebUI port), so the screen says which.
 void drawSearch(const char *title, const String &line1, const String &line2) {
   const uint8_t phase = (millis() / 400) % 4;  // 0..3 dots lit
-  const String key = String("S") + title + line1 + line2 + phase;
+  const BatteryBadge badge = batteryBadge();
+  const String key = String("S") + title + line1 + line2 + badge.key() + phase;
   if (key == lastDrawn) return;
   const bool full = lastDrawn.length() == 0 || lastDrawn[0] != 'S' ||
                     lastDrawn.substring(0, lastDrawn.length() - 1) != key.substring(0, key.length() - 1);
@@ -1259,11 +1508,19 @@ void drawSearch(const char *title, const String &line1, const String &line2) {
   if (full) {
     screen.fill(COLOR_BLACK);
     screen.text(4, 4, "APERTAR", COLOR_GREY, 1);
-    screen.centred(16, title, COLOR_WHITE, 2);
-    screen.centred(34, line1.c_str(), COLOR_BLUE, 2);
-    screen.centred(52, line2.c_str(), COLOR_GREY, 1);
+    drawBatteryBadge(badge, COLOR_BLACK);
+    if (screen.tall()) {
+      int16_t y = screen.wrapped(26, title, COLOR_WHITE, 2, 3);
+      y = screen.wrapped(y + 8, line1, COLOR_BLUE, 2, 2);
+      screen.wrapped(y + 8, line2, COLOR_GREY, 1, 3);
+    } else {
+      screen.centred(16, title, COLOR_WHITE, 2);
+      screen.centred(34, line1.c_str(), COLOR_BLUE, 2);
+      screen.centred(52, line2.c_str(), COLOR_GREY, 1);
+    }
   }
-  for (uint8_t i = 0; i < 3; ++i) screen.rect(62 + i * 14, 64, 8, 8, i < phase ? COLOR_BLUE : COLOR_BLACK);
+  const int16_t dotsX = screen.width() / 2 - 18, dotsY = screen.height() - 16;
+  for (uint8_t i = 0; i < 3; ++i) screen.rect(dotsX + i * 14, dotsY, 8, 8, i < phase ? COLOR_BLUE : COLOR_BLACK);
 }
 
 // Operating time left in minutes, from the battery percent and the 60 s average current.
@@ -1294,46 +1551,99 @@ void drawMain(const RemoteState &s) {
   else if (!s.camera) { big = "NO CAMERA"; bigColor = COLOR_ORANGE; }
   else if (s.mode == Mode::Managed && !s.used) { big = "NEW"; bigColor = COLOR_ORANGE; }
   else if (s.standby) { big = "STANDBY"; bigColor = COLOR_GREY; }
-  else if (s.recording) { big = "REC"; bigColor = COLOR_WHITE; bg = COLOR_RED; }
+  else if (s.recording) { big = "REC"; bigColor = COLOR_RED; }  // black background, red REC
   else { big = "READY"; bigColor = COLOR_GREEN; }
 
   const char *peak = !s.camera || !s.peakingKnown ? "" : (s.peaking ? "PEAKING ON" : "PEAKING OFF");
   const bool showMessage = s.messageAtMs != 0 && millis() - s.messageAtMs < MESSAGE_MS;
   const String bottom = s.busy ? String("...") : (showMessage ? String(s.message) : String(peak));
-  const int left = minutesLeft();
-  const bool low = left >= 0 && left <= LOW_BATTERY_MINUTES;
-  char lowText[16] = "";
-  if (low) snprintf(lowText, sizeof(lowText), "BATT %dMIN", left);
+  const BatteryBadge badge = batteryBadge();
 
   const String label = upper(String(s.name));
   const bool unused = s.mode == Mode::Managed && !s.used;
-  const String key = String(big) + "|" + bottom + "|" + lowText + "|" + label + (s.peaking ? "P" : "");
+  const String key = String(big) + "|" + bottom + "|" + badge.key() + "|" + label + (s.peaking ? "P" : "");
   if (key == lastDrawn) return;
   lastDrawn = key;
 
   screen.fill(bg);
-  screen.text(4, 4, label.c_str(), bg == COLOR_RED ? COLOR_WHITE : COLOR_GREY, 1);
+  const uint16_t bottomColor = showMessage || s.busy ? COLOR_WHITE : (s.peaking ? COLOR_GREEN : COLOR_GREY);
+  if (screen.tall()) {
+    // Portrait, 80 x 160: the badge on top, the name under it, the status in the middle, the line below it wrapped.
+    drawBatteryBadge(badge, bg);
+    screen.centred(15, label.substring(0, 19).c_str(), bg == COLOR_RED ? COLOR_WHITE : COLOR_GREY, 1);
+    if (unused) {
+      screen.centred(28, big, bigColor, StickDisplay::fitScale(big, 72, 5));
+      screen.wrapped(64, String("ID ") + upper(String(stickId)), COLOR_GREY, 1, 2);
+      screen.wrapped(92, showMessage ? String(s.message) : String("NAME IN WEBUI"), COLOR_WHITE, 2, 4);
+      return;
+    }
+    const uint8_t scale = StickDisplay::fitScale(big, 72, 5);
+    screen.centred(64 - 5 * scale / 2, big, bigColor, scale);
+    screen.wrapped(108, bottom, bg == COLOR_RED ? COLOR_WHITE : bottomColor, 2, 3);
+    return;
+  }
+  screen.text(4, 4, fitLabel(label, badge).c_str(), bg == COLOR_RED ? COLOR_WHITE : COLOR_GREY, 1);
   if (unused) {
     // A stick the camera has no name for: say so, with the id the WebUI lists it under.
-    if (low) screen.text(160 - static_cast<int16_t>(strlen(lowText)) * 4 - 4, 4, lowText, COLOR_RED, 1);
+    drawBatteryBadge(badge, bg);
     screen.centred(16, big, bigColor, 5);
     screen.centred(48, (String("ID ") + upper(String(stickId))).c_str(), COLOR_GREY, 1);
     screen.centred(62, showMessage ? s.message : "NAME IN WEBUI", COLOR_WHITE, 2);
     return;
   }
-  if (low) screen.text(160 - static_cast<int16_t>(strlen(lowText)) * 4 - 4, 4, lowText, bg == COLOR_RED ? COLOR_WHITE : COLOR_RED, 1);
+  drawBatteryBadge(badge, bg);
   const uint8_t scale = strlen(big) <= 5 ? 5 : 3;
   screen.centred(scale == 5 ? 22 : 28, big, bigColor, scale);
-  const uint16_t bottomColor = showMessage || s.busy ? COLOR_WHITE : (s.peaking ? COLOR_GREEN : COLOR_GREY);
   screen.centred(64, bottom.c_str(), bg == COLOR_RED ? COLOR_WHITE : bottomColor, 2);
+}
+
+// While a knob turns (and after a press that changed a value): what it changes and the value now, large, and a
+// small red REC while the camera records. A new value redraws only the value band, so a fast turn does not flicker.
+void drawKnob(const RemoteState &s) {
+  const uint16_t bg = COLOR_BLACK;
+  const String frame = String("K") + s.knobLabel + (s.recording ? "|R|" : "|-|");
+  const String key = frame + s.knobValue;
+  if (key == lastDrawn) return;
+  const bool sameFrame = lastDrawn.startsWith(frame);
+  lastDrawn = key;
+  const int16_t W = screen.width(), H = screen.height();
+  const bool tall = screen.tall();
+  // Portrait: the label and the value 19 px below it, as one group; landscape: the value centred under the label.
+  const int16_t valueTop = tall ? 72 : 24;
+  const int16_t valueHeight = H - valueTop - (tall ? 8 : 0);
+  const bool hasValue = s.knobValue[0] != 0;
+  if (!sameFrame) {
+    screen.fill(bg);
+    if (s.recording) screen.text(4, 4, "REC", COLOR_RED, 1);
+    if (hasValue) {
+      if (tall)
+        screen.centred(43, s.knobLabel, COLOR_GREY, StickDisplay::fitScale(s.knobLabel, W - 8, 2));
+      else
+        screen.centred(14, s.knobLabel, COLOR_GREY, StickDisplay::fitScale(s.knobLabel, W - 8, 2));
+    }
+  } else {
+    screen.rect(0, valueTop, W, valueHeight, bg);
+  }
+  const char *big = hasValue ? s.knobValue : s.knobLabel;
+  const uint8_t scale = StickDisplay::fitScale(big, W - 8, tall ? 4 : 5);
+  const char *dash = big[0] ? strchr(big + 1, '-') : nullptr;
+  if (tall && scale < 3 && dash) {
+    // Portrait, a range (2.2-6.5M): two lines, broken after the dash.
+    const String first = String(big).substring(0, dash - big + 1), second = String(dash + 1);
+    const uint8_t sc = min(StickDisplay::fitScale(first.c_str(), W - 8, 4), StickDisplay::fitScale(second.c_str(), W - 8, 4));
+    screen.centred(valueTop, first.c_str(), COLOR_WHITE, sc);
+    screen.centred(valueTop + 7 * sc, second.c_str(), COLOR_WHITE, sc);
+    return;
+  }
+  screen.centred(tall ? valueTop : valueTop + (valueHeight - 5 * scale) / 2, big, COLOR_WHITE, scale);
 }
 
 void goDeepSleep() {
   Serial.println("deep sleep: press A to wake");
   wakeScreen();
   screen.fill(COLOR_BLACK);
-  screen.centred(22, "SLEEP", COLOR_GREY, 4);
-  screen.centred(60, "PRESS A TO WAKE", COLOR_GREY, 1);
+  screen.centred(screen.height() / 2 - 18, "SLEEP", COLOR_GREY, StickDisplay::fitScale("SLEEP", screen.width() - 8, 4));
+  screen.wrapped(screen.height() / 2 + 20, "PRESS A TO WAKE", COLOR_GREY, 1, 2);
   delay(1500);
   digitalWrite(REC_LED_PIN, REC_LED_OFF);
   pmu.backlight(false);
@@ -1381,6 +1691,18 @@ void IRAM_ATTR encoderIsr() {
   const uint8_t now = (digitalRead(GROVE_PIN_1) << 1) | digitalRead(GROVE_PIN_2);
   encoderTransitions += kTable[(encoderLast << 2) | now];
   encoderLast = now;
+}
+
+// A turn or pot move: to the network task, and the screen lights (its label and value follow with the answer).
+bool queueKnob(const InputEvent &e) {
+  if (xQueueSend(actionQueue, &e, 0) != pdTRUE) return false;
+  const bool wasDark = !screenOn;
+  wakeScreen();
+  if (wasDark) {
+    const InputEvent refresh{"", InputKind::Refresh, Gesture::Press, 0};  // the state for the screen after the value
+    xQueueSend(actionQueue, &refresh, 0);
+  }
+  return true;
 }
 
 // Adafruit NeoRotary 4 (Quad Rotary Encoder with NeoPixels) over seesaw I2C, as Core's NeoRotary4Input.cpp:
@@ -1447,7 +1769,7 @@ class NeoRotary {
         snprintf(e.input, sizeof(e.input), "enc%c", static_cast<char>('0' + i));
         e.kind = InputKind::Turn;
         e.amount = static_cast<int16_t>(constrain(d, -100, 100));
-        xQueueSend(actionQueue, &e, 0);
+        queueKnob(e);
       }
     }
     uint32_t bits = 0;
@@ -1614,7 +1936,7 @@ void pollGrove() {
       snprintf(e.input, sizeof(e.input), "pot%d", i);
       e.kind = InputKind::Value;
       e.amount = static_cast<int16_t>(value);
-      if (xQueueSend(actionQueue, &e, 0) == pdTRUE) {
+      if (queueKnob(e)) {
         potSent[i] = value;
         potLastSendMs = millis();
       }
@@ -1627,13 +1949,14 @@ void pollGrove() {
     strcpy(e.input, "enc0");
     e.kind = InputKind::Turn;
     e.amount = static_cast<int16_t>(constrain(steps, -100, 100));
-    if (xQueueSend(actionQueue, &e, 0) == pdTRUE) encoderTaken += e.amount;
+    if (queueKnob(e)) encoderTaken += e.amount;
   }
 }
 
 }  // namespace
 
 void loadRememberedDraw();
+void loadOrientation();
 
 void setup() {
   Serial.begin(115200);
@@ -1642,7 +1965,7 @@ void setup() {
   digitalWrite(REC_LED_PIN, REC_LED_OFF);
   pmu.begin();
   loadRememberedDraw();
-  screen.begin();
+  loadOrientation();
   buttonA.begin();
   buttonB.begin();
   screenOnSinceMs = lastActivityMs = lastCameraSeenMs = millis();
@@ -1660,6 +1983,7 @@ void setup() {
   if (configured()) {
     xTaskCreatePinnedToCore(networkTask, "net", 8192, nullptr, 1, nullptr, 0);
   }
+  screen.begin();  // after the network task starts: Wi-Fi comes up during the panel's 0.8 s of init
   // A wake from deep sleep by button A is a wake, not a record press (A is still down: begin() skips it).
 }
 
@@ -1670,6 +1994,24 @@ uint32_t lastDrawSaveMs = 0;
 void loadRememberedDraw() {
   store.begin("remote", false);
   rememberedMa = store.getFloat("ma", 0);
+}
+
+// The screen's orientation from the WebUI, kept in flash so the stick starts with it (written only on a change).
+uint8_t shownRotation = 0;
+
+void loadOrientation() {
+  shownRotation = store.getUChar("rot", 0) & 3;
+  shared.rotation = shownRotation;
+  screen.orient(shownRotation);
+}
+
+void applyOrientation(uint8_t rotation) {
+  if (rotation == shownRotation) return;
+  shownRotation = rotation;
+  screen.orient(rotation);
+  if (screenOn) screen.fill(COLOR_BLACK);
+  lastDrawn = "";
+  store.putUChar("rot", rotation);
 }
 
 // After 3 minutes on battery, keep the 60 s average draw; written to flash at most every 5 minutes, and only
@@ -1710,6 +2052,8 @@ uint32_t lastBatterySeq = 0;
 uint32_t lastIdentifySeq = 0;
 uint32_t identifyUntilMs = 0;   // Identify: the LED blinks and the screen shows the name until then
 uint32_t lastDropSeq = 0;
+uint32_t lastKnobSeq = 0;
+uint32_t knobUntilMs = 0;       // the knob screen shows until then
 uint32_t dropWarnUntilMs = 0;   // dropped frames: the tally blinks (dark 100 ms, lit 100 ms) until then
 constexpr uint32_t DROP_WARN_MS = 2000;   // each new drop: at least 2 s of blinking from that moment
 constexpr uint32_t IDENTIFY_MS = 4000;
@@ -1820,9 +2164,23 @@ void loop() {
     showBattery();
   }
   if (s.camera) lastCameraSeenMs = millis();
+  applyOrientation(s.rotation);
+  if (s.knobSeq != lastKnobSeq) {
+    lastKnobSeq = s.knobSeq;
+    knobUntilMs = millis() + KNOB_SCREEN_MS;
+    wakeScreen();
+  }
 
   if (screenOn) {
-    if (batteryScreenUntilMs && millis() < batteryScreenUntilMs) {
+    if (knobUntilMs && static_cast<int32_t>(millis() - knobUntilMs) < 0) {
+      drawKnob(s);
+    } else if (knobUntilMs) {
+      knobUntilMs = 0;
+      lastDrawn = "";
+    }
+    if (knobUntilMs) {
+      // the knob screen is up
+    } else if (batteryScreenUntilMs && millis() < batteryScreenUntilMs) {
       drawBatteryScreen();
       lastActivityMs = millis();
     } else {
